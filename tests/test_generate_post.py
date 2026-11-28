@@ -23,8 +23,11 @@ def make_articles(count):
 
 class GeneratePostTests(unittest.TestCase):
     def test_classifies_all_news_and_caps_selection_at_15(self):
-        messages = SimpleNamespace(
-            create=lambda **kwargs: SimpleNamespace(
+        call = {}
+
+        def create(**kwargs):
+            call.update(kwargs)
+            return SimpleNamespace(
                 content=[SimpleNamespace(text=json.dumps({
                     "important": True,
                     "articles": [
@@ -33,12 +36,17 @@ class GeneratePostTests(unittest.TestCase):
                     ],
                 }, ensure_ascii=False))]
             )
+
+        messages = SimpleNamespace(
+            create=create
         )
         articles = make_articles(20)
 
         with patch.object(generate_post.anthropic, "Anthropic", return_value=SimpleNamespace(messages=messages)):
             selected = generate_post.classify_important_news(articles)
 
+        self.assertEqual(call["model"], "claude-haiku-5-5")
+        self.assertIn("AI story 20", call["messages"][0]["content"])
         self.assertEqual(len(selected), 15)
         self.assertEqual(selected[0]["title"], "AI story 1")
         self.assertEqual(selected[-1]["title"], "AI story 15")
