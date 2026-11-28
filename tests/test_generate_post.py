@@ -1,3 +1,4 @@
+import datetime
 import json
 import tempfile
 import unittest
@@ -21,21 +22,27 @@ def make_articles(count):
     ]
 
 
+def make_response(text, *, thinking=None, stop_reason="end_turn"):
+    content = []
+    if thinking is not None:
+        content.append(SimpleNamespace(type="thinking", thinking=thinking))
+    content.append(SimpleNamespace(type="text", text=text))
+    return SimpleNamespace(content=content, stop_reason=stop_reason)
+
+
 class GeneratePostTests(unittest.TestCase):
     def test_classifies_all_news_and_caps_selection_at_15(self):
         call = {}
 
         def create(**kwargs):
             call.update(kwargs)
-            return SimpleNamespace(
-                content=[SimpleNamespace(text=json.dumps({
+            return make_response(json.dumps({
                     "important": True,
                     "articles": [
                         {"id": index, "category": "モデル発表", "summary": f"要約{index}"}
                         for index in range(1, 19)
                     ],
-                }, ensure_ascii=False))]
-            )
+                }, ensure_ascii=False), thinking="internal reasoning")
 
         messages = SimpleNamespace(
             create=create
@@ -51,12 +58,12 @@ class GeneratePostTests(unittest.TestCase):
         self.assertEqual(selected[0]["title"], "AI story 1")
         self.assertEqual(selected[-1]["title"], "AI story 15")
 
-    def test_generate_article_uses_sonnet_5_and_only_includes_15_articles(self):
+    def test_generate_article_uses_sonnet_5_5_and_only_includes_15_articles(self):
         call = {}
 
         def create(**kwargs):
             call.update(kwargs)
-            return SimpleNamespace(content=[SimpleNamespace(text="# Generated")])
+            return make_response("# Generated", thinking="internal reasoning")
 
         selected = make_articles(16)
         with patch.object(
@@ -67,9 +74,83 @@ class GeneratePostTests(unittest.TestCase):
             content = generate_post.generate_article(selected)
 
         self.assertEqual(content, "# Generated")
-        self.assertEqual(call["model"], "claude-sonnet-5")
+        self.assertEqual(call["model"], "claude-sonnet-5-5")
+        self.assertEqual(call["max_tokens"], 16000)
         self.assertIn("AI story 15", call["messages"][0]["content"])
         self.assertNotIn("AI story 16", call["messages"][0]["content"])
+
+    def test_truncated_sonnet_response_is_rejected(self):
+        with patch.object(
+            generate_post.anthropic,
+            "Anthropic",
+            return_value=SimpleNamespace(
+                messages=SimpleNamespace(
+                    create=lambda **kwargs: make_response("# Incomplete", stop_reason="max_tokens")
+                )
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                generate_post.generate_article(make_articles(1))
+
+    def test_invalid_haiku_json_is_retried_and_string_ids_are_accepted(self):
+        responses = iter([
+            make_response("not json"),
+            make_response(json.dumps({
+                "important": True,
+                "articles": [{
+                    "id": "1",
+                    "category": ["invalid"],
+                    "summary": "Haiku summary",
+                }],
+            })),
+        ])
+        create = patch.object(
+            generate_post.anthropic,
+            "Anthropic",
+            return_value=SimpleNamespace(
+                messages=SimpleNamespace(create=lambda **kwargs: next(responses))
+            ),
+        )
+
+        with create:
+            selected = generate_post.classify_important_news(make_articles(1))
+
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["category"], "AIニュース")
+        self.assertEqual(selected[0]["rss_summary"], "Summary 1")
+        self.assertEqual(selected[0]["summary"], "Haiku summary")
+
+    def test_sonnet_receives_original_rss_summary(self):
+        call = {}
+
+        def create(**kwargs):
+            call.update(kwargs)
+            return make_response("# Generated")
+
+        article = make_articles(1)[0]
+        article.update(rss_summary="Original feed description", summary="Haiku summary")
+        with patch.object(
+            generate_post.anthropic,
+            "Anthropic",
+            return_value=SimpleNamespace(messages=SimpleNamespace(create=create)),
+        ):
+            generate_post.generate_article([article])
+
+        self.assertIn("Original feed description", call["messages"][0]["content"])
+        self.assertIn("Haiku summary", call["messages"][0]["content"])
+
+    def test_excludes_urls_referenced_by_recent_posts(self):
+        articles = make_articles(2)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            posts_dir = Path(temp_dir)
+            recent_date = datetime.date.today() - datetime.timedelta(days=1)
+            (posts_dir / f"{recent_date}.md").write_text(
+                f"> 参照: {articles[0]['link']}\n", encoding="utf-8"
+            )
+            with patch.object(generate_post, "POSTS_DIR", posts_dir):
+                fresh = generate_post.exclude_recently_referenced_news(articles)
+
+        self.assertEqual([article["title"] for article in fresh], ["AI story 2"])
 
     def test_skips_sonnet_when_no_important_news_is_selected(self):
         with tempfile.TemporaryDirectory() as temp_dir:

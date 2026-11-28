@@ -44,7 +44,7 @@ GitHub Pages へデプロイ
 | 役割 | 技術 |
 |------|------|
 | ニュース選定 | [Claude Haiku 5.5](https://www.anthropic.com) (Anthropic API) |
-| 記事生成 | [Claude Sonnet 5](https://www.anthropic.com) (Anthropic API) |
+| 記事生成 | [Claude Sonnet 5.5](https://www.anthropic.com) (Anthropic API) |
 | ニュース収集 | RSS フィード + [feedparser](https://feedparser.readthedocs.io/) |
 | 静的サイト | [Hugo](https://gohugo.io/) |
 | 自動化 | [GitHub Actions](https://github.com/features/actions) |
@@ -131,7 +131,7 @@ hugo server --source site
 | RSS 収集 | 7つのフィードから過去3日分の記事を取得 |
 | フィルタリング | AI 関連キーワードで絞り込み（重複除去含む） |
 | ニュース選定 | Claude Haiku 5.5 が全記事を分類・抽出・要約し、重要ニュースを最大15件選定 |
-| 記事生成 | 重要ニュースがある場合、Claude Sonnet 5 が最大15件を日本語の記事にまとめる |
+| 記事生成 | 重要ニュースがある場合、Claude Sonnet 5.5 が最大15件を日本語の記事にまとめる |
 | コミット | `site/content/posts/YYYY-MM-DD.md` を main へプッシュ |
 | ビルド | Hugo でミニファイ付きビルド |
 | デプロイ | GitHub Pages へ公開 |
