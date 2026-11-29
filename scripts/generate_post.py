@@ -4,11 +4,13 @@ Daily AI news article generator using Claude API + RSS feeds.
 Fetches AI-related news from the past few days and generates a Japanese article.
 """
 
+import argparse
 import os
 import sys
 import datetime
 import json
 import re
+import tempfile
 from pathlib import Path
 
 import feedparser
@@ -307,15 +309,26 @@ description: "{title_escaped}"
 
     POSTS_DIR.mkdir(parents=True, exist_ok=True)
     post_path = POSTS_DIR / f"{date.strftime('%Y-%m-%d')}.md"
-    post_path.write_text(post_content, encoding="utf-8")
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=POSTS_DIR, delete=False
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            temp_file.write(post_content)
+        temp_path.chmod(post_path.stat().st_mode & 0o777 if post_path.exists() else 0o644)
+        temp_path.replace(post_path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
     return post_path
 
 
-def main() -> None:
+def main(force: bool = False) -> None:
     today = datetime.date.today()
     post_path = POSTS_DIR / f"{today.strftime('%Y-%m-%d')}.md"
 
-    if post_path.exists():
+    if post_path.exists() and not force:
         print(f"Post for {today} already exists: {post_path}. Skipping.")
         return
 
@@ -347,4 +360,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Generate the daily AI news post.")
+    parser.add_argument("--force", action="store_true", help="overwrite today's existing post")
+    main(force=parser.parse_args().force)

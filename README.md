@@ -139,6 +139,14 @@ hugo server --source site
 スケジュール: 毎日 `0 0 * * *`（UTC）= 09:00 JST  
 手動実行: Actions タブから `workflow_dispatch` で即時実行可能。
 
+当日の記事を最新のスクリプトで再生成するには、Actions → **Daily AI News Post** → **Run workflow** で最新の `main` を選び、`force` に `true` を指定して実行します。過去の実行の再実行はその実行時の古いコミットを使うため、代わりに新しい手動実行を開始してください。CLI では次のように実行できます。
+
+```bash
+gh workflow run daily-post.yml --ref main -f force=true
+```
+
+`force` の既定値は `false` で、定期実行と同様に当日の既存記事をスキップします。`true` の場合は生成に成功した記事を上書きし、変更を main にコミットして Pages に公開します。重要なニュースがない場合や生成に失敗した場合、既存記事はそのまま残ります。ローカルでは `python scripts/generate_post.py --force` で同様に上書きできます。
+
 ### RSS フィードソース
 
 | ソース | URL |

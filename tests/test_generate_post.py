@@ -31,6 +31,85 @@ def make_response(text, *, thinking=None, stop_reason="end_turn"):
 
 
 class GeneratePostTests(unittest.TestCase):
+    def test_existing_post_is_skipped_without_force(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            posts_dir = Path(temp_dir)
+            post = posts_dir / f"{datetime.date.today()}.md"
+            post.write_text("original", encoding="utf-8")
+            with (
+                patch.object(generate_post, "POSTS_DIR", posts_dir),
+                patch.object(generate_post, "fetch_recent_news") as fetch,
+            ):
+                generate_post.main()
+
+            fetch.assert_not_called()
+            self.assertEqual(post.read_text(encoding="utf-8"), "original")
+
+    def test_force_regenerates_existing_post(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            posts_dir = Path(temp_dir)
+            post = posts_dir / f"{datetime.date.today()}.md"
+            post.write_text("original", encoding="utf-8")
+            articles = make_articles(1)
+            with (
+                patch.object(generate_post, "POSTS_DIR", posts_dir),
+                patch.object(generate_post, "fetch_recent_news", return_value=articles),
+                patch.object(generate_post, "classify_important_news", return_value=articles),
+                patch.object(generate_post, "generate_article", return_value="# New title\nNew body"),
+            ):
+                generate_post.main(force=True)
+
+            content = post.read_text(encoding="utf-8")
+            self.assertIn('title: "New title"', content)
+            self.assertIn("New body", content)
+            self.assertNotIn("original", content)
+
+    def test_force_preserves_existing_post_when_generation_fails(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            posts_dir = Path(temp_dir)
+            post = posts_dir / f"{datetime.date.today()}.md"
+            post.write_text("original", encoding="utf-8")
+            articles = make_articles(1)
+            with (
+                patch.object(generate_post, "POSTS_DIR", posts_dir),
+                patch.object(generate_post, "fetch_recent_news", return_value=articles),
+                patch.object(generate_post, "classify_important_news", return_value=articles),
+                patch.object(generate_post, "generate_article", side_effect=ValueError("failed")),
+                self.assertRaisesRegex(ValueError, "failed"),
+            ):
+                generate_post.main(force=True)
+
+            self.assertEqual(post.read_text(encoding="utf-8"), "original")
+
+    def test_force_preserves_existing_post_when_no_important_news_is_selected(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            posts_dir = Path(temp_dir)
+            post = posts_dir / f"{datetime.date.today()}.md"
+            post.write_text("original", encoding="utf-8")
+            with (
+                patch.object(generate_post, "POSTS_DIR", posts_dir),
+                patch.object(generate_post, "fetch_recent_news", return_value=make_articles(1)),
+                patch.object(generate_post, "classify_important_news", return_value=[]),
+            ):
+                generate_post.main(force=True)
+
+            self.assertEqual(post.read_text(encoding="utf-8"), "original")
+
+    def test_save_failure_preserves_existing_post_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            posts_dir = Path(temp_dir)
+            post = posts_dir / f"{datetime.date.today()}.md"
+            post.write_text("original", encoding="utf-8")
+            with (
+                patch.object(generate_post, "POSTS_DIR", posts_dir),
+                patch.object(Path, "replace", side_effect=OSError("failed")),
+                self.assertRaisesRegex(OSError, "failed"),
+            ):
+                generate_post.save_post("# New title\nNew body", datetime.date.today())
+
+            self.assertEqual(post.read_text(encoding="utf-8"), "original")
+            self.assertEqual(list(posts_dir.iterdir()), [post])
+
     def test_classifies_all_news_and_caps_selection_at_15(self):
         call = {}
 
