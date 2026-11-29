@@ -50,7 +50,13 @@ jobs:
       - name: Generate daily AI news post
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python scripts/generate_post.py
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force == 'true' }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            python scripts/generate_post.py --force
+          else
+            python scripts/generate_post.py
+          fi
 
       # ---------------------------------------------------------------
       # 3. 新しい記事を main ブランチへコミット & プッシュ
