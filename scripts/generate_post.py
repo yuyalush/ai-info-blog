@@ -46,8 +46,10 @@ HAIKU_MODEL = "claude-haiku-5-5"
 SONNET_MODEL = "claude-sonnet-5-5"
 MAX_SELECTED_ARTICLES = 15
 SONNET_MAX_TOKENS = 16000
+HAIKU_MAX_TOKENS = 12000
 HAIKU_MAX_ATTEMPTS = 2
-RECENT_REFERENCE_PATTERN = re.compile(r"^>\s*参照:\s*(https?://\S+)", re.MULTILINE)
+RECENT_REFERENCE_LINE_PATTERN = re.compile(r"^>\s*参照:\s*(.*)$", re.MULTILINE)
+URL_PATTERN = re.compile(r"https?://\S+")
 
 
 def is_ai_related(title: str, summary: str) -> bool:
@@ -123,12 +125,15 @@ def exclude_recently_referenced_news(
             continue
 
         content = post_path.read_text(encoding="utf-8")
-        recent_urls.update(RECENT_REFERENCE_PATTERN.findall(content))
+        for reference_line in RECENT_REFERENCE_LINE_PATTERN.findall(content):
+            recent_urls.update(URL_PATTERN.findall(reference_line))
 
     return [article for article in articles if article["link"] not in recent_urls]
 
 
 def extract_response_text(message, model: str) -> str:
+    if getattr(message, "stop_reason", None) == "refusal":
+        raise ValueError(f"{model} refused the request")
     if getattr(message, "stop_reason", None) == "max_tokens":
         raise ValueError(f"{model} response was truncated at max_tokens")
 
@@ -169,7 +174,7 @@ def classify_important_news(articles: list[dict]) -> list[dict]:
     for attempt in range(HAIKU_MAX_ATTEMPTS):
         message = client.messages.create(
             model=HAIKU_MODEL,
-            max_tokens=6000,
+            max_tokens=HAIKU_MAX_TOKENS,
             messages=[{"role": "user", "content": prompt}],
         )
         try:

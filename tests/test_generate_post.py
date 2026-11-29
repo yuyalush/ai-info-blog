@@ -92,6 +92,11 @@ class GeneratePostTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "truncated"):
                 generate_post.generate_article(make_articles(1))
 
+    def test_refusal_response_is_rejected(self):
+        response = SimpleNamespace(content=[], stop_reason="refusal")
+        with self.assertRaisesRegex(ValueError, "refused"):
+            generate_post.extract_response_text(response, "Claude")
+
     def test_invalid_haiku_json_is_retried_and_string_ids_are_accepted(self):
         responses = iter([
             make_response("not json"),
@@ -140,17 +145,34 @@ class GeneratePostTests(unittest.TestCase):
         self.assertIn("Haiku summary", call["messages"][0]["content"])
 
     def test_excludes_urls_referenced_by_recent_posts(self):
-        articles = make_articles(2)
+        articles = make_articles(3)
         with tempfile.TemporaryDirectory() as temp_dir:
             posts_dir = Path(temp_dir)
             recent_date = datetime.date.today() - datetime.timedelta(days=1)
             (posts_dir / f"{recent_date}.md").write_text(
-                f"> 参照: {articles[0]['link']}\n", encoding="utf-8"
+                f"> 参照: {articles[0]['link']} / {articles[1]['link']}\n",
+                encoding="utf-8",
             )
             with patch.object(generate_post, "POSTS_DIR", posts_dir):
                 fresh = generate_post.exclude_recently_referenced_news(articles)
 
-        self.assertEqual([article["title"] for article in fresh], ["AI story 2"])
+        self.assertEqual([article["title"] for article in fresh], ["AI story 3"])
+
+    def test_haiku_uses_increased_token_limit(self):
+        call = {}
+
+        def create(**kwargs):
+            call.update(kwargs)
+            return make_response(json.dumps({"important": False, "articles": []}))
+
+        with patch.object(
+            generate_post.anthropic,
+            "Anthropic",
+            return_value=SimpleNamespace(messages=SimpleNamespace(create=create)),
+        ):
+            generate_post.classify_important_news(make_articles(1))
+
+        self.assertEqual(call["max_tokens"], 12000)
 
     def test_skips_sonnet_when_no_important_news_is_selected(self):
         with tempfile.TemporaryDirectory() as temp_dir:
