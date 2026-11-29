@@ -6,7 +6,7 @@ GitHub Copilot・Claude・ChatGPT などの AI 開発ツールや LLM の最新�
 
 ## 概要
 
-毎朝 09:00 JST に GitHub Actions が起動し、前日の AI 関連ニュースを RSS フィードから収集、Claude API で日本語記事を生成して GitHub Pages に自動デプロイします。
+毎朝 09:00 JST に GitHub Actions が起動し、過去3日分の AI 関連ニュースを RSS フィードから収集します。Claude Haiku が重要ニュースを分類・抽出・要約し、重要な記事があれば Claude Sonnet が日本語記事を生成して GitHub Pages に自動デプロイします。
 
 ```
 毎日 09:00 JST
@@ -15,10 +15,13 @@ GitHub Copilot・Claude・ChatGPT などの AI 開発ツールや LLM の最新�
 GitHub Actions 起動
   │
   ▼
-RSS フィード収集（7ソース）
+RSS フィード収集（過去3日分）
   │
   ▼
-Claude Sonnet が日本語記事を生成
+Claude Haiku が分類・抽出・要約（最大15件）
+  │
+  ▼
+重要ニュースがあれば Claude Sonnet が記事を生成
   │
   ▼
 Hugo でビルド
@@ -40,7 +43,8 @@ GitHub Pages へデプロイ
 
 | 役割 | 技術 |
 |------|------|
-| 記事生成 | [Claude Sonnet 4.6](https://www.anthropic.com) (Anthropic API) |
+| ニュース選定 | [Claude Haiku 5.5](https://www.anthropic.com) (Anthropic API) |
+| 記事生成 | [Claude Sonnet 5.5](https://www.anthropic.com) (Anthropic API) |
 | ニュース収集 | RSS フィード + [feedparser](https://feedparser.readthedocs.io/) |
 | 静的サイト | [Hugo](https://gohugo.io/) |
 | 自動化 | [GitHub Actions](https://github.com/features/actions) |
@@ -124,9 +128,10 @@ hugo server --source site
 
 | ステップ | 内容 |
 |----------|------|
-| RSS 収集 | 7つのフィードから過去3日分の記事を取得 |
+| RSS 収集 | 10のフィードから過去3日分の記事を取得 |
 | フィルタリング | AI 関連キーワードで絞り込み（重複除去含む） |
-| 記事生成 | Claude Sonnet 4.6 が日本語で3〜5セクションの記事を生成 |
+| ニュース選定 | Claude Haiku 5.5 が全記事を分類・抽出・要約し、重要ニュースを最大15件選定 |
+| 記事生成 | 重要ニュースがある場合、Claude Sonnet 5.5 が最大15件を日本語の記事にまとめる |
 | コミット | `site/content/posts/YYYY-MM-DD.md` を main へプッシュ |
 | ビルド | Hugo でミニファイ付きビルド |
 | デプロイ | GitHub Pages へ公開 |
