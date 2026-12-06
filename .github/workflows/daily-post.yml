@@ -34,6 +34,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Update checkout to latest main
+        run: git pull --ff-only origin main
+
       # ---------------------------------------------------------------
       # 2. Python セットアップ & 記事生成
       # ---------------------------------------------------------------
