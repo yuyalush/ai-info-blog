@@ -12,6 +12,8 @@ import json
 import re
 import tempfile
 from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import feedparser
 import anthropic
@@ -52,6 +54,36 @@ HAIKU_MAX_TOKENS = 12000
 HAIKU_MAX_ATTEMPTS = 2
 RECENT_REFERENCE_LINE_PATTERN = re.compile(r"^>\s*参照:\s*(.*)$", re.MULTILINE)
 URL_PATTERN = re.compile(r"https?://\S+")
+
+
+def github_identity_token() -> str:
+    url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    separator = "&" if "?" in url else "?"
+    request = Request(
+        url + separator + urlencode({"audience": "https://api.anthropic.com"}),
+        headers={"Authorization": f"Bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"},
+    )
+    with urlopen(request, timeout=30) as response:
+        token = json.load(response)["value"]
+    if not isinstance(token, str) or not token:
+        raise ValueError("GitHub OIDC response did not contain an identity token")
+    return token
+
+
+def create_claude_client():
+    auth_mode = os.environ.get("ANTHROPIC_AUTH_MODE")
+    if auth_mode == "github_oidc":
+        credentials = anthropic.WorkloadIdentityCredentials(
+            identity_token_provider=github_identity_token,
+            federation_rule_id=os.environ["ANTHROPIC_FEDERATION_RULE_ID"],
+            organization_id=os.environ["ANTHROPIC_ORGANIZATION_ID"],
+            service_account_id=os.environ["ANTHROPIC_SERVICE_ACCOUNT_ID"],
+            workspace_id=os.environ["ANTHROPIC_WORKSPACE_ID"],
+        )
+        return anthropic.Anthropic(credentials=credentials)
+    if auth_mode:
+        raise ValueError(f"Unsupported ANTHROPIC_AUTH_MODE: {auth_mode}")
+    return anthropic.Anthropic()
 
 
 def is_ai_related(title: str, summary: str) -> bool:
@@ -151,7 +183,7 @@ def extract_response_text(message, model: str) -> str:
 
 
 def classify_important_news(articles: list[dict]) -> list[dict]:
-    client = anthropic.Anthropic()
+    client = create_claude_client()
 
     news_text = "\n".join(
         f"{index}. [{article['source']}] ({article['published']}) "
@@ -236,7 +268,7 @@ def classify_important_news(articles: list[dict]) -> list[dict]:
 
 
 def generate_article(articles: list[dict]) -> str:
-    client = anthropic.Anthropic()
+    client = create_claude_client()
 
     news_text = "\n".join(
         f"- [{a['source']}] ({a['published']}) {a['title']}\n"

@@ -49,7 +49,11 @@ jobs:
 
       - name: Generate daily AI news post
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_AUTH_MODE: github_oidc
+          ANTHROPIC_FEDERATION_RULE_ID: fdrl_016pBohP2yU51KFyzGcxSzDi
+          ANTHROPIC_ORGANIZATION_ID: d57ef3e4-7473-45a3-84d3-fb3deab255fb
+          ANTHROPIC_SERVICE_ACCOUNT_ID: svac_017M5Swe8Bo4JU1nwwoaoLEu
+          ANTHROPIC_WORKSPACE_ID: wrkspc_01PrBhLL8cyxcauRwKkVwxTm
           FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force == 'true' }}
         run: |
           if [ "$FORCE" = "true" ]; then
