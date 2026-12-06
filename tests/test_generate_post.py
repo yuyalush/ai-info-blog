@@ -1,5 +1,7 @@
 import datetime
+import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +33,76 @@ def make_response(text, *, thinking=None, stop_reason="end_turn"):
 
 
 class GeneratePostTests(unittest.TestCase):
+    def test_github_oidc_requests_a_fresh_token_with_the_required_audience(self):
+        requests = []
+
+        def open_token(request, timeout):
+            requests.append((request, timeout))
+            return io.BytesIO(json.dumps({"value": f"token-{len(requests)}"}).encode())
+
+        with (
+            patch.dict(os.environ, {
+                "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.com/token?existing=1",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+            }),
+            patch.object(generate_post, "urlopen", side_effect=open_token),
+        ):
+            self.assertEqual(generate_post.github_identity_token(), "token-1")
+            self.assertEqual(generate_post.github_identity_token(), "token-2")
+
+        request, timeout = requests[0]
+        self.assertEqual(
+            request.full_url,
+            "https://example.com/token?existing=1&audience=https%3A%2F%2Fapi.anthropic.com",
+        )
+        self.assertEqual(request.get_header("Authorization"), "Bearer request-token")
+        self.assertEqual(timeout, 30)
+
+    def test_github_oidc_rejects_an_empty_token(self):
+        with (
+            patch.dict(os.environ, {
+                "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.com/token",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+            }),
+            patch.object(generate_post, "urlopen", return_value=io.BytesIO(b'{"value": ""}')),
+            self.assertRaisesRegex(ValueError, "did not contain an identity token"),
+        ):
+            generate_post.github_identity_token()
+
+    def test_github_oidc_client_uses_explicit_federation_credentials(self):
+        config = {
+            "ANTHROPIC_AUTH_MODE": "github_oidc",
+            "ANTHROPIC_API_KEY": "old-api-key",
+            "ANTHROPIC_FEDERATION_RULE_ID": "rule",
+            "ANTHROPIC_ORGANIZATION_ID": "org",
+            "ANTHROPIC_SERVICE_ACCOUNT_ID": "service",
+            "ANTHROPIC_WORKSPACE_ID": "workspace",
+        }
+        with (
+            patch.dict(os.environ, config, clear=True),
+            patch.object(generate_post.anthropic, "WorkloadIdentityCredentials") as credentials,
+            patch.object(generate_post.anthropic, "Anthropic") as client,
+        ):
+            generate_post.create_claude_client()
+
+        credentials.assert_called_once_with(
+            identity_token_provider=generate_post.github_identity_token,
+            federation_rule_id="rule",
+            organization_id="org",
+            service_account_id="service",
+            workspace_id="workspace",
+        )
+        client.assert_called_once_with(credentials=credentials.return_value)
+
+    def test_github_oidc_missing_config_does_not_fall_back_to_api_key(self):
+        with (
+            patch.dict(os.environ, {"ANTHROPIC_AUTH_MODE": "github_oidc"}, clear=True),
+            patch.object(generate_post.anthropic, "Anthropic") as client,
+            self.assertRaises(KeyError),
+        ):
+            generate_post.create_claude_client()
+        client.assert_not_called()
+
     def test_existing_post_is_skipped_without_force(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             posts_dir = Path(temp_dir)

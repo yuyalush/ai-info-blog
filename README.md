@@ -79,7 +79,8 @@ ai-info-blog/
 ### 必要なもの
 
 - GitHub アカウント
-- Anthropic API キー（[取得はこちら](https://console.anthropic.com/)）
+- Anthropic の組織・ワークスペースと、Workload Identity Federation（WIF）を設定できる組織管理者権限
+- ローカルで記事を生成する場合は Anthropic API キー（[取得はこちら](https://console.anthropic.com/)）
 
 ### 手順
 
@@ -90,13 +91,11 @@ git clone https://github.com/yuyalush/ai-info-blog.git
 cd ai-info-blog
 ```
 
-**2. GitHub Secrets に API キーを登録**
+**2. Claude の WIF を設定**
 
-リポジトリの Settings → Secrets and variables → Actions から追加するか、CLI で実行：
+[Claude Console](https://platform.claude.com/keys/workload-identity) で GitHub Actions 用の発行者、サービスアカウント、フェデレーションルールを設定する。発行者は `https://token.actions.githubusercontent.com`、オーディエンスは `https://api.anthropic.com`。対象ワークスペースへのアクセスを付与し、このリポジトリの `github-pages` 環境からの実行に一致するようルールを制限する。詳細は [Anthropic の設定手順](https://platform.claude.com/docs/en/manage-claude/wif-providers/github-actions)を参照。
 
-```bash
-echo "YOUR_ANTHROPIC_API_KEY" | gh secret set ANTHROPIC_API_KEY
-```
+`.github/workflows/daily-post.yml` の組織・ワークスペース・サービスアカウント・ルール ID はこのリポジトリ用の設定です。フォークでは自分の設定に変更してください。GitHub Actions は短期トークンを取得・更新するため、`ANTHROPIC_API_KEY` シークレットは使用しません。WIF でも Claude API の利用料金と制限は適用されます。
 
 **3. GitHub Pages を有効化**
 
