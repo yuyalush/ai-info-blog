@@ -489,6 +489,159 @@ Added feature two.
         self.assertEqual(updates[0]["title"], "ChatGPT new feature")
         self.assertEqual(updates[0]["link"], "https://openai.com/products/release-notes/#chatgpt-new-feature")
 
+    def test_openai_categories_and_item_evidence_survive_collection(self):
+        now = datetime.datetime(2026, 12, 12, 12, 57, tzinfo=datetime.timezone.utc)
+        source = next(s for s in generate_post.OFFICIAL_UPDATE_SOURCES if s["product"] == "chatgpt")
+        rss = b"""<rss version="2.0"><channel><title>OpenAI</title>
+        <link>https://openai.com/products/release-notes</link><description>updates</description>
+        <item><title>A new chat feature</title><category>chatgpt</category>
+        <link>https://openai.com/products/release-notes#CL-20261210-CHAT-657</link>
+        <pubDate>Thu, 10 Dec 2026 10:00:00 GMT</pubDate>
+        <description>ChatGPT introduces a distinctive feature for organizing conversations into projects.</description></item>
+        <item><title>Codex feature</title><category>codex</category>
+        <link>https://openai.com/products/release-notes#CL-20261210-CODEX-1</link>
+        <pubDate>Thu, 10 Dec 2026 10:00:00 GMT</pubDate>
+        <description>Codex integrates with ChatGPT while running code in isolated environments.</description></item>
+        </channel></rss>"""
+        with (
+            patch.object(generate_post, "OFFICIAL_UPDATE_SOURCES", [source]),
+            patch.object(generate_post, "fetch_public_url", return_value=rss),
+        ):
+            updates = generate_post.collect_official_updates(now=now)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["product"], "chatgpt")
+        self.assertEqual(updates[0]["link"], "https://openai.com/products/release-notes#CL-20261210-CHAT-657")
+        self.assertIn("organizing conversations", updates[0]["verification_evidence"]["text"])
+        self.assertNotIn("isolated environments", updates[0]["verification_evidence"]["text"])
+
+    def test_official_rss_item_is_verified_without_fetching_landing_page(self):
+        article = make_articles(1)[0]
+        article.update(
+            link="https://openai.com/products/release-notes#CL-20261210-CHAT-657",
+            is_official=True,
+            verification_evidence={
+                "link": "https://openai.com/products/release-notes#CL-20261210-CHAT-657",
+                "source_url": "https://openai.com/products/release-notes/rss.xml",
+                "text": "ChatGPT introduces a distinctive feature for organizing conversations into projects.",
+            },
+        )
+        response = make_response(json.dumps({"articles": [
+            {"id": 1, "supported": True, "safe_summary": "チャットを整理できる。"}
+        ]}, ensure_ascii=False))
+        captured = {}
+        def create(**kwargs):
+            captured.update(kwargs)
+            return response
+        with (
+            patch.object(generate_post, "fetch_public_url", side_effect=AssertionError("unexpected page fetch")) as fetch,
+            patch.object(generate_post, "create_claude_client",
+                         return_value=SimpleNamespace(messages=SimpleNamespace(create=create))),
+        ):
+            result = generate_post.verify_important_news([article])
+        self.assertEqual(result[0]["verification_status"], "verified")
+        self.assertIn("organizing conversations", captured["messages"][0]["content"])
+        fetch.assert_not_called()
+
+    def test_api_repeated_date_headings_keep_separate_verification_evidence(self):
+        source = {"url": "https://developers.openai.com/api/docs/changelog.md",
+                  "source": "OpenAI API 公式更新履歴", "product": "openai_api"}
+        now = datetime.datetime(2026, 12, 12, 12, 57, tzinfo=datetime.timezone.utc)
+        body = b"""## December, 2026
+### Dec 11
+Update
+
+The API adds a video understanding tool that analyzes uploaded video content.
+
+### Dec 11
+Update
+
+The API adds watermark management for generated image assets and exported media.
+"""
+        articles = generate_post.parse_official_markdown(body, source, now - datetime.timedelta(days=3), now)
+        self.assertEqual(len(articles), 2)
+        self.assertIn("video understanding", articles[0]["verification_evidence"]["text"])
+        self.assertNotIn("watermark", articles[0]["verification_evidence"]["text"])
+        self.assertIn("watermark management", articles[1]["verification_evidence"]["text"])
+        self.assertNotIn("video understanding", articles[1]["verification_evidence"]["text"])
+        response = make_response(json.dumps({"articles": [
+            {"id": 1, "supported": True, "safe_summary": "動画を解析。"},
+            {"id": 2, "supported": True, "safe_summary": "透かしを管理。"},
+        ]}, ensure_ascii=False))
+        with (
+            patch.object(generate_post, "fetch_public_url", side_effect=AssertionError("unexpected page fetch")) as fetch,
+            patch.object(generate_post, "create_claude_client",
+                         return_value=SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response))),
+        ):
+            result = generate_post.verify_important_news(articles)
+        self.assertEqual([a["verification_status"] for a in result], ["verified", "verified"])
+        fetch.assert_not_called()
+
+    def test_missing_anchor_evidence_does_not_verify_whole_landing_page(self):
+        article = make_articles(1)[0]
+        article.update(link="https://openai.com/products/release-notes#missing", is_official=True)
+        page = b"<nav>Navigation text</nav><h2 id='other'>Another item</h2><p>Unrelated information.</p>"
+        with (
+            patch.object(generate_post, "fetch_public_url", return_value=page),
+            patch.object(generate_post, "create_claude_client") as client,
+        ):
+            result = generate_post.verify_important_news([article])
+        self.assertEqual(result[0]["verification_status"], "unavailable")
+        client.assert_not_called()
+
+    def test_fragment_fallback_passes_only_target_item_to_verifier(self):
+        article = make_articles(1)[0]
+        article.update(link="https://openai.com/products/release-notes#target", is_official=True)
+        page = b"""<nav>UNRELATED NAVIGATION</nav><section><h2 id="target">Target feature</h2>
+        <p>ChatGPT now supports a useful capability for organizing long conversations.</p>
+        <h2 id="next">Next item</h2><p>UNRELATED NEXT ITEM</p></section>"""
+        captured = {}
+        def create(**kwargs):
+            captured.update(kwargs)
+            return make_response('{"articles": [{"id": 1, "supported": true, "safe_summary": "ok"}]}')
+        with (
+            patch.object(generate_post, "fetch_public_url", return_value=page),
+            patch.object(generate_post, "create_claude_client",
+                         return_value=SimpleNamespace(messages=SimpleNamespace(create=create))),
+        ):
+            result = generate_post.verify_important_news([article])
+        self.assertEqual(result[0]["verification_status"], "verified")
+        prompt = captured["messages"][0]["content"]
+        self.assertIn("organizing long conversations", prompt)
+        self.assertNotIn("UNRELATED NAVIGATION", prompt)
+        self.assertNotIn("UNRELATED NEXT ITEM", prompt)
+
+    def test_insufficient_or_mismatched_stored_evidence_is_not_verified(self):
+        article = make_articles(1)[0]
+        article.update(
+            link="https://openai.com/products/release-notes#target",
+            is_official=True,
+            verification_evidence={
+                "link": "https://openai.com/products/release-notes#other",
+                "source_url": "https://openai.com/products/release-notes/rss.xml",
+                "text": "Other item has long and detailed information that is unrelated to the selected item.",
+            },
+        )
+        page = b"<h2 id='target'>Target</h2><p>Too short.</p><h2>Other</h2><p>Lots of unrelated text here.</p>"
+        with (
+            patch.object(generate_post, "fetch_public_url", return_value=page),
+            patch.object(generate_post, "create_claude_client") as client,
+        ):
+            result = generate_post.verify_important_news([article])
+        self.assertEqual(result[0]["verification_status"], "unavailable")
+        client.assert_not_called()
+
+    def test_generic_official_landing_page_is_not_used_as_evidence(self):
+        article = make_articles(1)[0]
+        article.update(link="https://claude.com/changelog", is_official=True, link_is_item=False)
+        with (
+            patch.object(generate_post, "fetch_public_url") as fetch,
+            patch.object(generate_post, "create_claude_client") as client,
+        ):
+            result = generate_post.verify_important_news([article])
+        self.assertEqual(result[0]["verification_status"], "unavailable")
+        fetch.assert_not_called()
+        client.assert_not_called()
+
     def test_official_announcement_is_primary_and_report_is_supplemental(self):
         report = {
             "title": "Claude Code 2.4 adds background sessions",

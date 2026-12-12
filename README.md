@@ -136,7 +136,7 @@ hugo server --source site
 | ニュース収集 | 既存10フィードと公式更新履歴から過去72時間の記事を取得。取得元ごとにタイムアウトとサイズ上限を適用 |
 | フィルタリング | AI 関連キーワードで絞り込み、項目アンカーを保持しつつ追跡パラメーターを除いたURL・製品・バージョン・見出しで重複を保守的に統合（公式情報を主リンクに設定） |
 | ニュース選定 | Claude Haiku 5.5 が全記事を分類・抽出・要約し、重要ニュースを最大15件選定 |
-| 裏取り | 選定上位3件まで、信頼済みホストの公開ページ本文を取得して主張を照合。取得不能なら出典に帰属し、根拠不足なら候補から除外 |
+| 裏取り | 選定上位3件まで、収集済みの公式RSS・API履歴の項目本文、またはリンク先本文を使って主張を照合。取得不能なら出典に帰属し、根拠不足なら候補から除外 |
 | 記事生成 | 重要ニュースがある場合、Claude Sonnet 5.5 が最大15件を日本語の記事にまとめる |
 | コミット | `site/content/posts/YYYY-MM-DD.md` を main へプッシュ |
 | ビルド | Hugo でミニファイ付きビルド |
@@ -176,9 +176,9 @@ gh workflow run daily-post.yml --ref main -f force=true
 | Claude Code | [Anthropic Claude Code releases](https://api.github.com/repos/anthropics/claude-code/releases) | GitHub Releases API |
 | Claude | [Claude changelog](https://claude.com/changelog) | HTML |
 | OpenAI API | [OpenAI API changelog](https://developers.openai.com/api/docs/changelog.md) | Markdown |
-| ChatGPT | [OpenAI release notes RSS](https://openai.com/products/release-notes/rss.xml)（ChatGPT 項目に限定） | RSS |
+| ChatGPT | [OpenAI release notes RSS](https://openai.com/products/release-notes/rss.xml)（カテゴリがある場合は `chatgpt` 項目に限定。`codex` は除外） | RSS |
 
-公式履歴・RSS・リンク先ページはいずれも信頼済みHTTPSホストのみ取得し、リダイレクト先も再検査します。個々の取得には10秒のタイムアウトと本文サイズ上限があり、取得元が失敗しても他の取得元の処理は続行します。本文検証はリンク先の公開ページを取得できる記事に限り、確認状態に応じて記事内の表現を調整します。根拠不足と判定された候補は記事生成に渡しません。記事タイトルには確認済み内容の日本語見出しを使い、得られなければ中立的なタイトルにします。モデルが生成した参照IDは候補に紐づくURLへ置き換え、候補外URLは記事から除去します。
+公式履歴・RSS・リンク先ページはいずれも信頼済みHTTPSホストのみ取得し、リダイレクト先も再検査します。個々の取得には10秒のタイムアウトと本文サイズ上限があり、取得元が失敗しても他の取得元の処理は続行します。本文検証では、収集済みの公式RSS項目またはAPI Markdown項目に十分な本文があれば再利用します。なければリンク先を取得し、アンカー付きリンクでは対応する項目だけを抽出します。項目を特定できない場合は未確認のままにします。根拠不足と判定された候補は記事生成に渡しません。記事タイトルには確認済み内容の日本語見出しを使い、得られなければ中立的なタイトルにします。モデルが生成した参照IDは候補に紐づくURLへ置き換え、候補外URLは記事から除去します。
 
 ネットワークや Anthropic API に依存しない回帰テストは次のコマンドで実行できます。
 

@@ -15,7 +15,7 @@ import tempfile
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 import feedparser
@@ -89,6 +89,7 @@ FETCH_TIMEOUT_SECONDS = 10
 MAX_FEED_BYTES = 2_000_000
 MAX_PAGE_BYTES = 1_000_000
 MAX_VERIFICATION_CHARS = 6000
+MIN_EVIDENCE_CHARS = 40
 MAX_VERIFIED_ARTICLES = 3
 
 # Keywords to filter for AI relevance
@@ -414,6 +415,11 @@ def parse_official_markdown(
             "title": title,
             "summary": text[:400],
             "link": urljoin(source["url"], link),
+            "verification_evidence": {
+                "link": normalize_url(urljoin(source["url"], link)),
+                "source_url": source["url"],
+                "text": text[:MAX_VERIFICATION_CHARS],
+            },
             "link_is_item": True,
             "published": published.strftime("%Y-%m-%d"),
             "source": source["source"],
@@ -509,8 +515,15 @@ def collect_official_updates(
                     if source["product"] == "github_copilot" and "copilot" not in f"{title} {summary}".lower():
                         continue
                     if source["product"] == "chatgpt":
-                        categories = " ".join(tag.get("term", "") for tag in entry.get("tags", []))
-                        if "chatgpt" not in f"{title} {summary} {categories}".lower():
+                        categories = {
+                            tag.get("term", "").strip().lower()
+                            for tag in entry.get("tags", [])
+                            if tag.get("term", "").strip()
+                        }
+                        if categories:
+                            if "chatgpt" not in categories or "codex" in categories:
+                                continue
+                        elif "chatgpt" not in f"{title} {summary}".lower():
                             continue
                     item_link = entry.get("link", "").strip()
                     if not item_link:
@@ -518,6 +531,14 @@ def collect_official_updates(
                     link = urljoin(source["url"], item_link)
                     if not title or not is_trusted_public_url(link):
                         continue
+                    content = next(
+                        (part.get("value", "") for part in entry.get("content", [])
+                         if part.get("value", "").strip()),
+                        entry.get("summary", ""),
+                    )
+                    evidence = extract_page_text(content.encode("utf-8"))
+                    if evidence.strip() == title:
+                        evidence = ""
                     articles.append({
                         "title": title,
                         "summary": html.unescape(summary)[:400].strip(),
@@ -527,6 +548,11 @@ def collect_official_updates(
                         "source": source["source"],
                         "product": source["product"],
                         "is_official": True,
+                        "verification_evidence": {
+                            "link": normalize_url(link),
+                            "source_url": source["url"],
+                            "text": evidence[:MAX_VERIFICATION_CHARS],
+                        },
                     })
             elif source["format"] == "github_releases":
                 for release in json.loads(body):
@@ -889,6 +915,74 @@ def extract_page_text(body: bytes) -> str:
     return " ".join(" ".join(parser.parts).split())
 
 
+class AnchorTextParser(HTMLParser):
+    def __init__(self, anchor: str):
+        super().__init__(convert_charrefs=True)
+        self.anchor = anchor
+        self.parts = []
+        self.depth = 0
+        self.target_depth = None
+        self.heading_level = None
+        self.done = False
+        self.hidden_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if self.done:
+            return
+        if self.heading_level is not None and re.fullmatch(r"h[1-6]", tag):
+            if int(tag[1]) <= self.heading_level:
+                self.done = True
+                return
+        if self.target_depth is None and attrs.get("id") == self.anchor:
+            self.target_depth = self.depth
+            if re.fullmatch(r"h[1-6]", tag):
+                self.heading_level = int(tag[1])
+        if self.target_depth is not None:
+            if tag in ("script", "style", "noscript", "svg", "nav", "footer", "header"):
+                self.hidden_depth += 1
+            elif not self.hidden_depth:
+                self.parts.append(" ")
+        if tag not in ("area", "base", "br", "col", "embed", "hr", "img",
+                       "input", "link", "meta", "param", "source", "track", "wbr"):
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        if self.done:
+            return
+        if tag not in ("area", "base", "br", "col", "embed", "hr", "img",
+                       "input", "link", "meta", "param", "source", "track", "wbr"):
+            self.depth = max(0, self.depth - 1)
+        if self.target_depth is not None:
+            if tag in ("script", "style", "noscript", "svg", "nav", "footer", "header") and self.hidden_depth:
+                self.hidden_depth -= 1
+            if (
+                self.heading_level is None and self.depth == self.target_depth
+                or self.heading_level is not None and self.depth < self.target_depth
+            ):
+                self.done = True
+
+    def handle_data(self, data):
+        if self.target_depth is not None and not self.done and not self.hidden_depth:
+            self.parts.append(data)
+
+
+def extract_anchor_text(body: bytes, fragment: str) -> str:
+    if not fragment or fragment.startswith(":~:"):
+        return ""
+    parser = AnchorTextParser(unquote(fragment))
+    parser.feed(body.decode("utf-8", errors="replace"))
+    parser.close()
+    return " ".join(" ".join(parser.parts).split())
+
+
+def sufficient_evidence(text: str) -> bool:
+    return (
+        len(text.strip()) >= MIN_EVIDENCE_CHARS
+        and not text.rstrip().endswith(("...", "…"))
+    )
+
+
 def parse_model_json(response_text: str) -> dict:
     start = response_text.index("{")
     result, _ = json.JSONDecoder().raw_decode(response_text[start:])
@@ -919,8 +1013,29 @@ def verify_important_news(articles: list[dict]) -> list[dict]:
         if index >= MAX_VERIFIED_ARTICLES:
             continue
         try:
-            body = fetch_public_url(article.get("link", ""), MAX_PAGE_BYTES)
-            page_text = extract_page_text(body)
+            link = article.get("link", "")
+            stored = article.get("verification_evidence", {})
+            page_text = ""
+            if (
+                article.get("is_official")
+                and isinstance(stored, dict)
+                and normalize_url(stored.get("link", "")) == normalize_url(link)
+                and is_trusted_public_url(stored.get("source_url", ""))
+                and isinstance(stored.get("text"), str)
+                and sufficient_evidence(stored["text"])
+            ):
+                page_text = stored["text"]
+            else:
+                if article.get("is_official") and not article.get("link_is_item", True):
+                    raise ValueError("The official update has no item-specific link or evidence")
+                body = fetch_public_url(link, MAX_PAGE_BYTES)
+                fragment = urlsplit(link).fragment
+                page_text = extract_anchor_text(body, fragment) if fragment else extract_page_text(body)
+                if fragment and (
+                    not sufficient_evidence(page_text)
+                    or page_text.strip() == article["title"].strip()
+                ):
+                    raise ValueError("The linked item contained insufficient readable text")
             if not page_text.strip():
                 raise ValueError("The linked page contained no readable text")
             evidence_by_id[index + 1] = page_text[:MAX_VERIFICATION_CHARS]
