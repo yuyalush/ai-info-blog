@@ -11,21 +11,25 @@ on:
         required: false
         default: 'false'
 
-permissions:
-  contents: write
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  generate-and-deploy:
+  build:
+    # 手動実行でも、本番用の生成・プッシュは main に限定する。
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: read
+      id-token: write
     environment:
+      # Claude の OIDC subject に含まれる環境名は変えない。
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      deployment: false
 
     steps:
       # ---------------------------------------------------------------
@@ -99,7 +103,7 @@ jobs:
             --baseURL "https://yuyalush.github.io/ai-info-blog/"
 
       # ---------------------------------------------------------------
-      # 5. GitHub Pages へデプロイ
+      # 5. GitHub Pages の成果物をアップロード
       # ---------------------------------------------------------------
       - name: Setup Pages
         uses: actions/configure-pages@v5
@@ -109,6 +113,17 @@ jobs:
         with:
           path: ./public
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
