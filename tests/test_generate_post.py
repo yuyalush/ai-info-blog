@@ -414,6 +414,81 @@ class GeneratePostTests(unittest.TestCase):
         self.assertEqual(updates[0]["published"], "2026-12-11")
         self.assertIn("OpenAI API capability", updates[0]["title"])
 
+    def test_api_changelog_parent_year_and_day_headings(self):
+        source = {
+            "url": "https://developers.openai.com/api/docs/changelog.md",
+            "source": "OpenAI API 公式更新履歴",
+            "product": "openai_api",
+        }
+        now = datetime.datetime(2026, 12, 8, 12, tzinfo=datetime.timezone.utc)
+        body = b"""# Changelog
+## December, 2026
+### Dec 6
+Update
+
+Released [OpenAI Java SDK 5.0](https://github.com/openai/openai-java/releases/tag/v5.0.0) with improved extensibility.
+
+### Dec 2
+Update
+
+An old API release.
+"""
+        updates = generate_post.parse_official_markdown(
+            body, source, now - datetime.timedelta(days=3), now
+        )
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["published"], "2026-12-06")
+        self.assertIn("OpenAI Java SDK 5.0", updates[0]["title"])
+        self.assertEqual(
+            updates[0]["link"],
+            "https://github.com/openai/openai-java/releases/tag/v5.0.0",
+        )
+
+    def test_api_changelog_multiple_updates_get_distinct_item_links(self):
+        source = {
+            "url": "https://developers.openai.com/api/docs/changelog.md",
+            "source": "OpenAI API 公式更新履歴", "product": "openai_api",
+        }
+        now = datetime.datetime(2026, 12, 8, 12, tzinfo=datetime.timezone.utc)
+        body = b"""## December, 2026
+### Dec 6
+Update
+
+Added feature one.
+
+Update
+
+Added feature two.
+"""
+        updates = generate_post.parse_official_markdown(
+            body, source, now - datetime.timedelta(days=3), now
+        )
+        self.assertEqual([u["title"] for u in updates], ["Added feature one.", "Added feature two."])
+        self.assertTrue(all("#:~:text=" in u["link"] for u in updates))
+        self.assertNotEqual(updates[0]["link"], updates[1]["link"])
+        self.assertEqual(len(generate_post.deduplicate_announcements(updates)), 2)
+
+    def test_chatgpt_rss_filters_other_products_and_keeps_item_fragment(self):
+        now = datetime.datetime(2026, 12, 12, 12, tzinfo=datetime.timezone.utc)
+        source = next(s for s in generate_post.OFFICIAL_UPDATE_SOURCES if s["product"] == "chatgpt")
+        rss = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>OpenAI Release Notes</title><link>https://openai.com/products/release-notes/</link>
+        <description>OpenAI updates</description>
+        <item><title>ChatGPT new feature</title><link>https://openai.com/products/release-notes/#chatgpt-new-feature</link>
+        <pubDate>Fri, 11 Dec 2026 10:00:00 GMT</pubDate><description>New in ChatGPT.</description></item>
+        <item><title>Codex new feature</title><link>https://openai.com/products/release-notes/#codex-feature</link>
+        <pubDate>Fri, 11 Dec 2026 10:00:00 GMT</pubDate><description>New in Codex.</description></item>
+        </channel></rss>"""
+        with (
+            patch.object(generate_post, "OFFICIAL_UPDATE_SOURCES", [source]),
+            patch.object(generate_post, "fetch_public_url", return_value=rss),
+        ):
+            updates = generate_post.collect_official_updates(now=now)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["published"], "2026-12-11")
+        self.assertEqual(updates[0]["title"], "ChatGPT new feature")
+        self.assertEqual(updates[0]["link"], "https://openai.com/products/release-notes/#chatgpt-new-feature")
+
     def test_official_announcement_is_primary_and_report_is_supplemental(self):
         report = {
             "title": "Claude Code 2.4 adds background sessions",
@@ -464,6 +539,39 @@ class GeneratePostTests(unittest.TestCase):
 
         self.assertEqual(len(generate_post.deduplicate_announcements(announcements)), 3)
 
+    def test_different_features_and_page_fragments_are_not_merged(self):
+        articles = [
+            {"title": "Claude Code adds session search", "summary": "",
+             "link": "https://claude.com/changelog#session-search", "product": "claude_code"},
+            {"title": "Claude Code adds session search export", "summary": "",
+             "link": "https://claude.com/changelog#session-search-export", "product": "claude_code"},
+        ]
+        merged = generate_post.deduplicate_announcements(articles)
+        self.assertEqual(len(merged), 2)
+        self.assertTrue(merged[0]["link"].endswith("#session-search"))
+        articles[1]["link"] = "https://github.com/anthropics/claude-code/releases/tag/export"
+        self.assertEqual(len(generate_post.deduplicate_announcements(articles)), 2)
+
+    def test_recent_references_are_item_specific_and_include_supplemental_links(self):
+        articles = [
+            {"title": "first", "link": "https://claude.com/changelog#first"},
+            {"title": "second", "link": "https://claude.com/changelog#second"},
+            {"title": "third", "link": "https://claude.com/changelog#third",
+             "supplemental_links": [{"link": "https://techcrunch.com/report"}]},
+            {"title": "generic", "link": "https://claude.com/changelog", "link_is_item": False},
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir)
+            date = datetime.date.today() - datetime.timedelta(days=1)
+            (path / f"{date}.md").write_text(
+                "> 参照: https://claude.com/changelog#first / https://techcrunch.com/report\n"
+                "> 参照: https://claude.com/changelog\n",
+                encoding="utf-8",
+            )
+            with patch.object(generate_post, "POSTS_DIR", path):
+                fresh = generate_post.exclude_recently_referenced_news(articles)
+        self.assertEqual([item["title"] for item in fresh], ["second", "generic"])
+
     def test_verifies_selected_story_against_linked_page(self):
         article = make_articles(1)[0]
         article.update(
@@ -506,6 +614,45 @@ class GeneratePostTests(unittest.TestCase):
         self.assertIn("Example", verified[0]["summary"])
         client.assert_not_called()
 
+    def test_unsupported_claim_is_excluded_from_sonnet_input(self):
+        bad, good = make_articles(2)
+        bad.update(title="Unsupported sensational claim", summary="Unsupported claim summary",
+                   rss_summary="Unsupported feed claim")
+        response = make_response(json.dumps({"articles": [
+            {"id": 1, "supported": False, "safe_summary": "Only a limited claim."},
+            {"id": 2, "supported": True, "safe_summary": "確認済みの情報。",
+             "safe_title": "確認済みのニュース"},
+        ]}, ensure_ascii=False))
+        captured = {}
+        def create(**kwargs):
+            if kwargs["model"] == generate_post.HAIKU_MODEL:
+                return response
+            captured.update(kwargs)
+            return make_response("# 記事\n## ニュース\n本文\n> 参照: [NEWS 1]")
+        with (
+            patch.object(generate_post, "fetch_public_url", return_value=b"<p>Page evidence</p>"),
+            patch.object(generate_post, "create_claude_client",
+                         return_value=SimpleNamespace(messages=SimpleNamespace(create=create))),
+        ):
+            articles = generate_post.verify_important_news([bad, good])
+            generate_post.generate_article(articles)
+        self.assertEqual(len(articles), 1)
+        prompt = captured["messages"][0]["content"]
+        self.assertNotIn("Unsupported sensational claim", prompt)
+        self.assertNotIn("Unsupported claim summary", prompt)
+        self.assertNotIn("Unsupported feed claim", prompt)
+        self.assertIn("確認済みの情報", prompt)
+
+    def test_unsupported_claim_without_summary_is_still_excluded(self):
+        article = make_articles(1)[0]
+        response = make_response('{"articles": [{"id": 1, "supported": false}]}')
+        with (
+            patch.object(generate_post, "fetch_public_url", return_value=b"<p>Page evidence</p>"),
+            patch.object(generate_post, "create_claude_client",
+                         return_value=SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response))),
+        ):
+            self.assertEqual(generate_post.verify_important_news([article]), [])
+
     def test_generated_references_are_resolved_only_to_candidate_urls(self):
         articles = [{
             "link": "https://github.blog/changelog/copilot-feature/",
@@ -524,11 +671,12 @@ class GeneratePostTests(unittest.TestCase):
         self.assertIn("https://techcrunch.com/2026/12/11/copilot/", result)
         self.assertNotIn("https://example.org/fake", result)
 
-    def test_article_lead_uses_only_a_verified_candidate_title(self):
+    def test_article_lead_uses_only_a_verified_japanese_title(self):
         article = make_articles(1)[0]
         article.update(
             original_title="Official Copilot feature is available",
             verification_status="verified",
+            verified_title="Copilotの新機能が利用可能に",
         )
 
         result = generate_post.finalize_article_lead(
@@ -538,7 +686,7 @@ class GeneratePostTests(unittest.TestCase):
             [article],
         )
 
-        self.assertIn("# Official Copilot feature is available", result)
+        self.assertIn("# Copilotの新機能が利用可能に", result)
         self.assertNotIn("Unsupported generated headline", result)
         self.assertNotIn("unsupported generated introduction", result)
         self.assertIn("## Verified story", result)
@@ -555,6 +703,13 @@ class GeneratePostTests(unittest.TestCase):
         self.assertIn("# AIニュースまとめ", result)
         self.assertNotIn("Unsupported headline", result)
         self.assertNotIn("Unsupported introduction", result)
+
+    def test_article_lead_is_neutral_without_verified_japanese_title(self):
+        article = make_articles(1)[0]
+        article.update(original_title="English headline", verification_status="verified")
+        result = generate_post.finalize_article_lead("# Generated\n## Story\nBody", [article])
+        self.assertTrue(result.startswith("# AIニュースまとめ\n"))
+        self.assertNotIn("English headline", result)
 
     def test_excludes_urls_referenced_by_recent_posts(self):
         articles = make_articles(3)
