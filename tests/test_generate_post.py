@@ -127,6 +127,7 @@ class GeneratePostTests(unittest.TestCase):
                 patch.object(generate_post, "POSTS_DIR", posts_dir),
                 patch.object(generate_post, "fetch_recent_news", return_value=articles),
                 patch.object(generate_post, "classify_important_news", return_value=articles),
+                patch.object(generate_post, "verify_important_news", return_value=articles),
                 patch.object(generate_post, "generate_article", return_value="# New title\nNew body"),
             ):
                 generate_post.main(force=True)
@@ -346,6 +347,43 @@ class GeneratePostTests(unittest.TestCase):
 
         self.assertEqual([item["title"] for item in updates], ["Claude Code feature"])
 
+    def test_existing_rss_industry_news_is_kept_with_official_updates(self):
+        now = datetime.datetime(2026, 12, 12, 12, tzinfo=datetime.timezone.utc)
+        feed_entry = {
+            "title": "AI model industry report",
+            "summary": "A report about GPT model adoption.",
+            "link": "https://techcrunch.com/2026/12/11/ai-model-report/",
+            "published_parsed": (2026, 12, 11, 9, 0, 0),
+        }
+        official = {
+            "title": "Copilot feature update",
+            "summary": "A new Copilot feature is available.",
+            "link": "https://github.blog/changelog/copilot-feature/",
+            "published": "2026-12-11",
+            "source": "GitHub Copilot 公式更新履歴",
+            "product": "github_copilot",
+            "is_official": True,
+        }
+        with (
+            patch.object(generate_post, "FEEDS", [{
+                "url": "https://techcrunch.com/category/ai/feed/",
+                "source": "TechCrunch",
+            }]),
+            patch.object(generate_post, "fetch_public_url", return_value=b"feed"),
+            patch.object(
+                generate_post.feedparser,
+                "parse",
+                return_value=SimpleNamespace(entries=[feed_entry]),
+            ),
+            patch.object(generate_post, "collect_official_updates", return_value=[official]),
+        ):
+            articles = generate_post.fetch_recent_news(now=now)
+
+        self.assertEqual({article["source"] for article in articles}, {
+            "TechCrunch",
+            "GitHub Copilot 公式更新履歴",
+        })
+
     def test_official_markdown_extracts_recent_release_items(self):
         source = {
             "url": "https://developers.openai.com/api/docs/changelog.md",
@@ -486,19 +524,58 @@ class GeneratePostTests(unittest.TestCase):
         self.assertIn("https://techcrunch.com/2026/12/11/copilot/", result)
         self.assertNotIn("https://example.org/fake", result)
 
+    def test_article_lead_uses_only_a_verified_candidate_title(self):
+        article = make_articles(1)[0]
+        article.update(
+            original_title="Official Copilot feature is available",
+            verification_status="verified",
+        )
+
+        result = generate_post.finalize_article_lead(
+            "# Unsupported generated headline\n"
+            "An unsupported generated introduction.\n"
+            "## Verified story\nBody\n",
+            [article],
+        )
+
+        self.assertIn("# Official Copilot feature is available", result)
+        self.assertNotIn("Unsupported generated headline", result)
+        self.assertNotIn("unsupported generated introduction", result)
+        self.assertIn("## Verified story", result)
+
+    def test_article_lead_is_neutral_when_no_page_is_verified(self):
+        article = make_articles(1)[0]
+        article["verification_status"] = "unavailable"
+
+        result = generate_post.finalize_article_lead(
+            "# Unsupported headline\nUnsupported introduction.\n## Story\nBody",
+            [article],
+        )
+
+        self.assertIn("# AIニュースまとめ", result)
+        self.assertNotIn("Unsupported headline", result)
+        self.assertNotIn("Unsupported introduction", result)
+
     def test_excludes_urls_referenced_by_recent_posts(self):
         articles = make_articles(3)
         with tempfile.TemporaryDirectory() as temp_dir:
             posts_dir = Path(temp_dir)
             recent_date = datetime.date.today() - datetime.timedelta(days=1)
             (posts_dir / f"{recent_date}.md").write_text(
-                f"> 参照: {articles[0]['link']} / {articles[1]['link']}\n",
+                f"> 参照: {articles[0]['link']}?utm_source=feed / "
+                f"{articles[1]['link']}?ref=homepage\n",
                 encoding="utf-8",
             )
             with patch.object(generate_post, "POSTS_DIR", posts_dir):
                 fresh = generate_post.exclude_recently_referenced_news(articles)
 
         self.assertEqual([article["title"] for article in fresh], ["AI story 3"])
+
+    def test_public_page_fetch_rejects_untrusted_hosts_and_non_https_urls(self):
+        self.assertFalse(generate_post.is_trusted_public_url("https://example.org/article"))
+        self.assertFalse(generate_post.is_trusted_public_url("http://github.blog/changelog/"))
+        self.assertFalse(generate_post.is_trusted_public_url("https://github.blog.example.org/"))
+        self.assertTrue(generate_post.is_trusted_public_url("https://api.github.com/repos/example"))
 
     def test_haiku_uses_increased_token_limit(self):
         call = {}

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-Daily AI news article generator using Claude API + RSS feeds.
-Fetches AI-related news from the past few days and generates a Japanese article.
+Daily AI news article generator using Claude API, RSS feeds, and official changelogs.
+Fetches AI-related news from the past 72 hours and generates a Japanese article.
 """
 
 import argparse
-import html
-import os
-import sys
 import datetime
+import html
 import json
+import os
 import re
+import sys
 import tempfile
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -227,7 +228,7 @@ def normalize_url(url: str) -> str:
         return url.strip()
 
 
-def parse_published_date(value: str, now: datetime.datetime) -> datetime.datetime | None:
+def parse_published_date(value: str) -> datetime.datetime | None:
     value = html.unescape(value or "").strip()
     for match in DATE_PATTERN.finditer(value):
         date_text = match.group(1).replace(".", "")
@@ -249,10 +250,15 @@ def published_from_feed_entry(entry) -> datetime.datetime | None:
         value = entry.get(field)
         if value:
             try:
-                parsed = datetime.datetime(*feedparser._parse_date(value)[:6], tzinfo=datetime.timezone.utc)
-                return parsed
-            except (TypeError, ValueError):
-                continue
+                parsed = parsedate_to_datetime(value)
+            except (TypeError, ValueError, OverflowError):
+                try:
+                    parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+                except (TypeError, ValueError):
+                    continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            return parsed.astimezone(datetime.timezone.utc)
     return None
 
 
@@ -313,7 +319,7 @@ class ChangelogHTMLParser(HTMLParser):
         summary = " ".join(" ".join(self.current["summary"]).split())
         published = None
         for date_value in self.current["date_values"] + [title, summary]:
-            published = parse_published_date(date_value, datetime.datetime.now(datetime.timezone.utc))
+            published = parse_published_date(date_value)
             if published:
                 break
         if title:
@@ -343,6 +349,8 @@ def parse_official_html(
             continue
         title = html.unescape(entry["title"]).strip()
         summary = html.unescape(entry["summary"]).strip()
+        if not DATE_PATTERN.sub("", title).strip(" -*—:|"):
+            title = re.split(r"(?<=[.!?])\s+", summary, maxsplit=1)[0].strip()
         if not title:
             continue
         articles.append({
@@ -394,7 +402,7 @@ def parse_official_markdown(
             finish_current()
             current = None
             heading_text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading.group(1)).strip()
-            heading_date = parse_published_date(heading_text, now)
+            heading_date = parse_published_date(heading_text)
             if heading_date:
                 active_date = heading_date
                 title = DATE_PATTERN.sub("", heading_text).strip(" -*—:|")
@@ -456,7 +464,10 @@ def collect_official_updates(
                     summary = re.sub(r"<[^>]+>", "", entry.get("summary", ""))
                     if source["product"] == "github_copilot" and "copilot" not in f"{title} {summary}".lower():
                         continue
-                    link = urljoin(source["url"], entry.get("link", ""))
+                    item_link = entry.get("link", "").strip()
+                    if not item_link:
+                        continue
+                    link = urljoin(source["url"], item_link)
                     if not title or not is_trusted_public_url(link):
                         continue
                     articles.append({
@@ -519,9 +530,16 @@ def fetch_recent_news(
 
                 title = html.unescape(entry.get("title", "")).strip()
                 summary = html.unescape(re.sub(r"<[^>]+>", "", entry.get("summary", "")))[:400]
-                link = urljoin(feed_info["url"], entry.get("link", ""))
+                item_link = entry.get("link", "").strip()
 
-                if not title or not is_ai_related(title, summary) or not is_trusted_public_url(link):
+                if (
+                    not title
+                    or not is_ai_related(title, summary)
+                    or not item_link
+                ):
+                    continue
+                link = urljoin(feed_info["url"], item_link)
+                if not is_trusted_public_url(link):
                     continue
 
                 articles.append({
@@ -942,6 +960,40 @@ def finalize_article_references(content: str, articles: list[dict]) -> str:
     return URL_PATTERN.sub(remove_unapproved_url, content)
 
 
+def finalize_article_lead(content: str, articles: list[dict]) -> str:
+    if not any("verification_status" in article for article in articles):
+        return content
+
+    verified = [
+        article for article in articles[:MAX_VERIFIED_ARTICLES]
+        if article.get("verification_status") == "verified"
+    ]
+    if verified:
+        title = re.sub(
+            r"\s+",
+            " ",
+            verified[0].get("original_title", verified[0]["title"]),
+        ).strip("# \t")
+        intro = [
+            "リンク先の公開本文と照合できた内容を中心に紹介します。",
+            "各項目は確認できた範囲に沿ってまとめています。",
+        ]
+    else:
+        title = "AIニュースまとめ"
+        intro = [
+            "過去72時間のAI関連ニュースをまとめます。",
+            "公開本文を確認できない項目は、確認済みの事実として扱わず出典に帰属して紹介します。",
+        ]
+
+    lines = content.splitlines()
+    first_section = next(
+        (index for index, line in enumerate(lines) if line.startswith("## ")),
+        len(lines),
+    )
+    sections = lines[first_section:]
+    return "\n".join([f"# {title}", *intro, "", *sections]).strip()
+
+
 def generate_article(articles: list[dict]) -> str:
     client = create_claude_client()
 
@@ -989,9 +1041,10 @@ def generate_article(articles: list[dict]) -> str:
         messages=[{"role": "user", "content": prompt}],
     )
 
-    return finalize_article_references(
+    finalized = finalize_article_references(
         extract_response_text(message, SONNET_MODEL), articles[:MAX_SELECTED_ARTICLES]
     )
+    return finalize_article_lead(finalized, articles[:MAX_SELECTED_ARTICLES])
 
 
 def save_post(content: str, date: datetime.date) -> Path:
