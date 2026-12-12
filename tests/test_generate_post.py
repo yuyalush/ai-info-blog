@@ -295,6 +295,197 @@ class GeneratePostTests(unittest.TestCase):
         self.assertIn("Original feed description", call["messages"][0]["content"])
         self.assertIn("Haiku summary", call["messages"][0]["content"])
 
+    def test_official_html_extracts_dated_item_and_enforces_72_hour_window(self):
+        source = {
+            "url": "https://github.blog/changelog/",
+            "source": "GitHub Copilot 公式更新履歴",
+            "product": "github_copilot",
+        }
+        now = datetime.datetime(2026, 12, 12, 12, tzinfo=datetime.timezone.utc)
+        body = b"""
+            <article><h2><a href="/changelog/copilot-feature/">Copilot coding feature</a></h2>
+            <time datetime="2026-12-11T09:00:00Z">Dec. 11, 2026</time>
+            <p>A new Copilot coding feature is available.</p></article>
+            <article><h2><a href="/changelog/old-feature/">Old Copilot feature</a></h2>
+            <time datetime="2026-12-08T11:59:00Z">Dec. 8, 2026</time>
+            <p>Outside the 72-hour collection window.</p></article>
+        """
+
+        updates = generate_post.parse_official_html(
+            body,
+            source,
+            now - datetime.timedelta(hours=72),
+            now,
+        )
+
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["published"], "2026-12-11")
+        self.assertEqual(updates[0]["title"], "Copilot coding feature")
+        self.assertEqual(
+            updates[0]["link"],
+            "https://github.blog/changelog/copilot-feature/",
+        )
+        self.assertTrue(updates[0]["is_official"])
+
+    def test_official_source_failure_does_not_stop_other_sources(self):
+        now = datetime.datetime(2026, 12, 12, 12, tzinfo=datetime.timezone.utc)
+        sources = [
+            {"url": "https://github.blog/changelog/feed/", "source": "Broken", "product": "github_copilot", "format": "rss"},
+            {"url": "https://code.claude.com/docs/en/changelog", "source": "Claude Code", "product": "claude_code", "format": "html"},
+        ]
+        page = b"""
+            <h2><a href="/updates/feature">Claude Code feature</a></h2>
+            <time datetime="2026-12-11">December 11, 2026</time>
+            <p>Claude Code adds a new feature.</p>
+        """
+        with (
+            patch.object(generate_post, "OFFICIAL_UPDATE_SOURCES", sources),
+            patch.object(generate_post, "fetch_public_url", side_effect=[TimeoutError(), page]),
+        ):
+            updates = generate_post.collect_official_updates(now=now)
+
+        self.assertEqual([item["title"] for item in updates], ["Claude Code feature"])
+
+    def test_official_markdown_extracts_recent_release_items(self):
+        source = {
+            "url": "https://developers.openai.com/api/docs/changelog.md",
+            "source": "OpenAI API 公式更新履歴",
+            "product": "openai_api",
+        }
+        now = datetime.datetime(2026, 12, 12, 12, tzinfo=datetime.timezone.utc)
+        body = b"""# Changelog
+
+## December 11, 2026
+
+- Added a new OpenAI API capability.
+- Improved API model responses.
+
+## December 8, 2026
+
+- This release is outside the window.
+"""
+
+        updates = generate_post.parse_official_markdown(
+            body,
+            source,
+            now - datetime.timedelta(hours=72),
+            now,
+        )
+
+        self.assertEqual(len(updates), 2)
+        self.assertEqual(updates[0]["published"], "2026-12-11")
+        self.assertIn("OpenAI API capability", updates[0]["title"])
+
+    def test_official_announcement_is_primary_and_report_is_supplemental(self):
+        report = {
+            "title": "Claude Code 2.4 adds background sessions",
+            "summary": "Claude Code 2.4 adds background tasks to coding sessions.",
+            "link": "https://techcrunch.com/2026/12/11/claude-code/?utm_source=rss",
+            "published": "2026-12-11",
+            "source": "TechCrunch",
+        }
+        official = {
+            "title": "Claude Code v2.4 adds background sessions",
+            "summary": "Claude Code 2.4 adds background tasks to sessions.",
+            "link": "https://github.com/anthropics/claude-code/releases/tag/v2.4",
+            "published": "2026-12-11",
+            "source": "Claude Code 公式リリース",
+            "product": "claude_code",
+            "is_official": True,
+        }
+
+        merged = generate_post.deduplicate_announcements([report, official])
+
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["link"], official["link"])
+        self.assertTrue(merged[0]["is_official"])
+        self.assertEqual(merged[0]["supplemental_links"][0]["source"], "TechCrunch")
+        self.assertNotIn("utm_source", merged[0]["supplemental_links"][0]["link"])
+
+    def test_similar_announcements_for_different_products_or_versions_stay_separate(self):
+        announcements = [
+            {
+                "title": "Copilot 1.2 adds agent mode",
+                "summary": "Copilot 1.2 adds agent mode for developers.",
+                "link": "https://github.blog/changelog/copilot-12/",
+                "product": "github_copilot",
+            },
+            {
+                "title": "Claude Code 1.2 adds agent mode",
+                "summary": "Claude Code 1.2 adds agent mode for developers.",
+                "link": "https://github.com/anthropics/claude-code/releases/tag/1.2",
+                "product": "claude_code",
+            },
+            {
+                "title": "Copilot 1.3 adds agent mode",
+                "summary": "Copilot 1.3 adds agent mode for developers.",
+                "link": "https://github.blog/changelog/copilot-13/",
+                "product": "github_copilot",
+            },
+        ]
+
+        self.assertEqual(len(generate_post.deduplicate_announcements(announcements)), 3)
+
+    def test_verifies_selected_story_against_linked_page(self):
+        article = make_articles(1)[0]
+        article.update(
+            link="https://github.blog/changelog/copilot-feature/",
+            source="GitHub Copilot 公式更新履歴",
+        )
+        response = make_response(json.dumps({
+            "articles": [{
+                "id": 1,
+                "supported": True,
+                "safe_summary": "公式ページによると、新機能が追加された。",
+            }],
+        }, ensure_ascii=False))
+        with (
+            patch.object(generate_post, "fetch_public_url", return_value=b"<p>Official release text.</p>"),
+            patch.object(
+                generate_post.anthropic,
+                "Anthropic",
+                return_value=SimpleNamespace(
+                    messages=SimpleNamespace(create=lambda **kwargs: response)
+                ),
+            ),
+        ):
+            verified = generate_post.verify_important_news([article])
+
+        self.assertEqual(verified[0]["verification_status"], "verified")
+        self.assertEqual(verified[0]["summary"], "公式ページによると、新機能が追加された。")
+
+    def test_unavailable_page_is_attributed_and_not_claimed_as_verified(self):
+        article = make_articles(1)[0]
+        article.update(link="https://github.blog/changelog/unavailable/")
+        with (
+            patch.object(generate_post, "fetch_public_url", side_effect=TimeoutError()),
+            patch.object(generate_post.anthropic, "Anthropic") as client,
+        ):
+            verified = generate_post.verify_important_news([article])
+
+        self.assertEqual(verified[0]["verification_status"], "unavailable")
+        self.assertIn("Example", verified[0]["title"])
+        self.assertIn("Example", verified[0]["summary"])
+        client.assert_not_called()
+
+    def test_generated_references_are_resolved_only_to_candidate_urls(self):
+        articles = [{
+            "link": "https://github.blog/changelog/copilot-feature/",
+            "supplemental_links": [{
+                "link": "https://techcrunch.com/2026/12/11/copilot/",
+            }],
+        }]
+
+        result = generate_post.finalize_article_references(
+            "## Copilot feature\n> 参照: [NEWS 1]\n"
+            "Invented source https://example.org/fake\n",
+            articles,
+        )
+
+        self.assertIn("https://github.blog/changelog/copilot-feature/", result)
+        self.assertIn("https://techcrunch.com/2026/12/11/copilot/", result)
+        self.assertNotIn("https://example.org/fake", result)
+
     def test_excludes_urls_referenced_by_recent_posts(self):
         articles = make_articles(3)
         with tempfile.TemporaryDirectory() as temp_dir:
