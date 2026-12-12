@@ -515,6 +515,28 @@ Added feature two.
         self.assertEqual(merged[0]["supplemental_links"][0]["source"], "TechCrunch")
         self.assertNotIn("utm_source", merged[0]["supplemental_links"][0]["link"])
 
+    def test_report_can_link_same_official_event_despite_different_headline(self):
+        official_link = "https://github.blog/changelog/copilot-session-search#search"
+        report = {
+            "title": "GitHub Copilot introduces session search for developers",
+            "summary": "GitHub Copilot session search.",
+            "link": "https://techcrunch.com/copilot-search",
+            "related_links": generate_post.feed_related_links({
+                "summary": '<p>Read the <a href="https://github.blog/changelog/'
+                           'copilot-session-search?utm_source=rss#search">announcement</a>.</p>',
+            }, "https://techcrunch.com/copilot-search"),
+        }
+        official = {
+            "title": "GitHub Copilot session search rolls out",
+            "summary": "Search sessions.",
+            "link": official_link,
+            "product": "github_copilot",
+            "is_official": True,
+        }
+        merged = generate_post.deduplicate_announcements([report, official])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["link"], official_link)
+
     def test_similar_announcements_for_different_products_or_versions_stay_separate(self):
         announcements = [
             {

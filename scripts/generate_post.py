@@ -262,6 +262,28 @@ def published_from_feed_entry(entry) -> datetime.datetime | None:
     return None
 
 
+class FeedLinkParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(href)
+
+
+def feed_related_links(entry, base_url: str) -> list[str]:
+    parser = FeedLinkParser()
+    parser.feed(entry.get("summary", ""))
+    return [
+        normalize_url(urljoin(base_url, link))
+        for link in parser.links
+        if is_trusted_public_url(urljoin(base_url, link))
+    ]
+
+
 class ChangelogHTMLParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -574,6 +596,7 @@ def fetch_recent_news(
                     "link": link,
                     "published": published.strftime("%Y-%m-%d"),
                     "source": feed_info["source"],
+                    "related_links": feed_related_links(entry, link),
                 })
 
         except Exception as exc:
@@ -637,6 +660,16 @@ def same_announcement(first: dict, second: dict) -> bool:
     second_version = announcement_version(second)
     if first_version and second_version and first_version != second_version:
         return False
+    if (
+        first.get("link_is_item", True)
+        and second.get("link_is_item", True)
+        and len(announcement_tokens(first) & announcement_tokens(second)) >= 2
+        and (
+            first_url in {normalize_url(url) for url in second.get("related_links", [])}
+            or second_url in {normalize_url(url) for url in first.get("related_links", [])}
+        )
+    ):
+        return True
 
     first_tokens = announcement_tokens(first)
     second_tokens = announcement_tokens(second)
