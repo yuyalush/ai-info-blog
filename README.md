@@ -6,7 +6,7 @@ GitHub Copilot・Claude・ChatGPT などの AI 開発ツールや LLM の最新�
 
 ## 概要
 
-毎朝 09:00 JST に GitHub Actions が起動し、過去3日分の AI 関連ニュースを RSS フィードから収集します。Claude Haiku が重要ニュースを分類・抽出・要約し、重要な記事があれば Claude Sonnet が日本語記事を生成して GitHub Pages に自動デプロイします。
+毎朝 09:00 JST に GitHub Actions が起動し、過去72時間の AI 関連ニュースを既存の RSS フィードと製品公式の更新履歴から収集します。同じ発表は公式情報を主リンクにして報道リンクを補足にまとめます。Claude Haiku が重要ニュースを分類・抽出・要約し、選ばれた上位最大3件は公開ページ本文と照合します。重要な記事があれば Claude Sonnet が日本語記事を生成して GitHub Pages に自動デプロイします。
 
 ```
 毎日 09:00 JST
@@ -15,10 +15,16 @@ GitHub Copilot・Claude・ChatGPT などの AI 開発ツールや LLM の最新�
 GitHub Actions 起動
   │
   ▼
-RSS フィード収集（過去3日分）
+RSS・公式更新履歴の収集（過去72時間）
+  │
+  ▼
+URL・製品・版・内容を使って同じ発表を統合（公式リンクを優先）
   │
   ▼
 Claude Haiku が分類・抽出・要約（最大15件）
+  │
+  ▼
+上位最大3件のリンク先本文を確認（取得できない場合は未確認として帰属表現）
   │
   ▼
 重要ニュースがあれば Claude Sonnet が記事を生成
@@ -45,7 +51,7 @@ GitHub Pages へデプロイ
 |------|------|
 | ニュース選定 | [Claude Haiku 5.5](https://www.anthropic.com) (Anthropic API) |
 | 記事生成 | [Claude Sonnet 5.5](https://www.anthropic.com) (Anthropic API) |
-| ニュース収集 | RSS フィード + [feedparser](https://feedparser.readthedocs.io/) |
+| ニュース収集 | RSS・公式更新履歴 + [feedparser](https://feedparser.readthedocs.io/) |
 | 静的サイト | [Hugo](https://gohugo.io/) |
 | 自動化 | [GitHub Actions](https://github.com/features/actions) |
 | ホスティング | [GitHub Pages](https://pages.github.com/) |
@@ -127,9 +133,10 @@ hugo server --source site
 
 | ステップ | 内容 |
 |----------|------|
-| RSS 収集 | 10のフィードから過去3日分の記事を取得 |
-| フィルタリング | AI 関連キーワードで絞り込み（重複除去含む） |
+| ニュース収集 | 既存10フィードと公式更新履歴から過去72時間の記事を取得。取得元ごとにタイムアウトとサイズ上限を適用 |
+| フィルタリング | AI 関連キーワードで絞り込み、項目アンカーを保持しつつ追跡パラメーターを除いたURL・製品・バージョン・見出しで重複を保守的に統合（公式情報を主リンクに設定） |
 | ニュース選定 | Claude Haiku 5.5 が全記事を分類・抽出・要約し、重要ニュースを最大15件選定 |
+| 裏取り | 選定上位3件まで、収集済みの公式RSS・API履歴の項目本文、またはリンク先本文を使って主張を照合。取得不能なら出典に帰属し、根拠不足なら候補から除外 |
 | 記事生成 | 重要ニュースがある場合、Claude Sonnet 5.5 が最大15件を日本語の記事にまとめる |
 | コミット | `site/content/posts/YYYY-MM-DD.md` を main へプッシュ |
 | ビルド | Hugo でミニファイ付きビルド |
@@ -159,6 +166,25 @@ gh workflow run daily-post.yml --ref main -f force=true
 | VentureBeat AI | venturebeat.com/category/ai |
 | The Verge | theverge.com |
 | Wired AI | wired.com/tag/ai |
+
+### 公式更新履歴ソース
+
+| 対象 | 取得元 | 形式 |
+|------|--------|------|
+| GitHub Copilot | [GitHub Changelog RSS](https://github.blog/changelog/feed/)（Copilot 項目に限定） | RSS |
+| Claude Code | [Claude Code changelog](https://code.claude.com/docs/en/changelog) | HTML |
+| Claude Code | [Anthropic Claude Code releases](https://api.github.com/repos/anthropics/claude-code/releases) | GitHub Releases API |
+| Claude | [Claude changelog](https://claude.com/changelog) | HTML |
+| OpenAI API | [OpenAI API changelog](https://developers.openai.com/api/docs/changelog.md) | Markdown |
+| ChatGPT | [OpenAI release notes RSS](https://openai.com/products/release-notes/rss.xml)（カテゴリがある場合は `chatgpt` 項目に限定。`codex` は除外） | RSS |
+
+公式履歴・RSS・リンク先ページはいずれも信頼済みHTTPSホストのみ取得し、リダイレクト先も再検査します。個々の取得には10秒のタイムアウトと本文サイズ上限があり、取得元が失敗しても他の取得元の処理は続行します。本文検証では、収集済みの公式RSS項目またはAPI Markdown項目に十分な本文があれば再利用します。なければリンク先を取得し、アンカー付きリンクでは対応する項目だけを抽出します。項目を特定できない場合は未確認のままにします。根拠不足と判定された候補は記事生成に渡しません。記事タイトルには確認済み内容の日本語見出しを使い、得られなければ中立的なタイトルにします。モデルが生成した参照IDは候補に紐づくURLへ置き換え、候補外URLは記事から除去します。
+
+ネットワークや Anthropic API に依存しない回帰テストは次のコマンドで実行できます。
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## ライセンス
 
