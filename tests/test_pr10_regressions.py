@@ -94,6 +94,16 @@ class PR10RegressionTests(unittest.TestCase):
         second = {**first, "link": "https://ai.googleblog.com/updates#second"}
         self.assertEqual(len(generate_post.deduplicate_announcements([first, second])), 2)
 
+    def test_same_headline_cannot_merge_distinct_official_items_via_report(self):
+        first = {"title": "Gemini adds folders", "link": "https://ai.googleblog.com/updates#first",
+                 "is_official": True}
+        second = {**first, "link": "https://ai.googleblog.com/updates#second"}
+        report = {**first, "link": "https://www.wired.com/story/folders", "is_official": False}
+        for articles in ([first, second, report], [report, first, second]):
+            with self.subTest(links=[item["link"] for item in articles]):
+                unique = generate_post.deduplicate_announcements(articles)
+                self.assertEqual({item["link"] for item in unique}, {first["link"], second["link"]})
+
     def test_reference_and_prose_preserve_full_approved_urls(self):
         fragment = "https://developers.openai.com/api/docs/changelog#:~:text=Added%20feature%20one."
         trailing_parenthesis = "https://github.blog/changelog/feature_(preview)"
@@ -104,6 +114,38 @@ class PR10RegressionTests(unittest.TestCase):
         self.assertIn(f"> 参照: {fragment} / {trailing_parenthesis}", result)
         self.assertIn(f"{fragment}、", result)
         self.assertIn(f"[preview]({trailing_parenthesis}).", result)
+
+    def test_apostrophe_is_part_of_a_markdown_url_but_can_delimit_an_html_attribute(self):
+        allowed = "https://github.blog/changelog/feature"
+        apostrophe = "https://github.blog/changelog/it's-ready"
+        fabricated = allowed + "'other"
+        content = (
+            f"[release]({apostrophe})\n"
+            f"[fabricated]({fabricated})\n"
+            f"<a href='{allowed}'>release</a>\n"
+            f"> 参照: [NEWS 2]\n"
+        )
+        result = generate_post.finalize_article_references(content, [{"link": allowed}, {"link": apostrophe}])
+        self.assertNotIn(fabricated, result)
+        self.assertIn(f"[release]({apostrophe})", result)
+        self.assertIn(f"<a href='{allowed}'>release</a>", result)
+        self.assertIn(f"> 参照: {apostrophe}", result)
+
+    def test_link_destination_punctuation_must_be_allowlisted(self):
+        approved = "https://github.blog/changelog/feature"
+        fabricated = approved + ";"
+        content = (
+            f"[release]({approved}).\n"
+            f"[fabricated]({fabricated})\n"
+            f"[formatted](<{fabricated}>)\n"
+            f"[reference]: {fabricated}\n"
+            f"<a href=\"{fabricated}\">fabricated</a>\n"
+            f"<{fabricated}>\n"
+        )
+        result = generate_post.finalize_article_references(content, [{"link": approved}])
+        self.assertIn(f"[release]({approved}).", result)
+        self.assertNotIn(fabricated, result)
+        self.assertEqual(result.count(approved), 1)
 
     def test_final_output_filters_urls_after_inserting_verified_title(self):
         model = make_response(
