@@ -109,7 +109,11 @@ SONNET_MAX_TOKENS = 16000
 HAIKU_MAX_TOKENS = 12000
 HAIKU_MAX_ATTEMPTS = 2
 RECENT_REFERENCE_LINE_PATTERN = re.compile(r"^>\s*参照:\s*(.*)$", re.MULTILINE)
-URL_PATTERN = re.compile(r"""https?://[^\s<>"'`、。「」『』（）【】]+""", re.IGNORECASE)
+URL_PATTERN = re.compile(r"""https?://[^\s<>"`]+""", re.IGNORECASE)
+HTML_ATTRIBUTE_END = re.compile(r"""<[a-z][^<>]*\s[\w:-]+\s*=\s*(?P<quote>["']?)$""", re.IGNORECASE)
+MARKDOWN_LINK_START = re.compile(r"\]\([ \t]*$")
+MARKDOWN_REFERENCE_START = re.compile(r"^[ \t]*\[[^\]\r\n]+\]:[ \t]*$")
+JAPANESE_URL_DELIMITER = re.compile(r"[、。「」『』（）【】]")
 TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref"}
 DATE_PATTERN = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}|"
@@ -674,6 +678,14 @@ def announcement_tokens(article: dict) -> set[str]:
     return tokens - EVENT_STOP_WORDS - products
 
 
+def announcement_item_urls(article: dict) -> list:
+    return [
+        urlsplit(normalize_url(item["link"]))
+        for item in (article, *article.get("supplemental_links", []))
+        if item.get("link")
+    ]
+
+
 def same_announcement(first: dict, second: dict) -> bool:
     first_url = normalize_url(first.get("link", ""))
     second_url = normalize_url(second.get("link", ""))
@@ -682,11 +694,11 @@ def same_announcement(first: dict, second: dict) -> bool:
 
     first_product = announcement_product(first)
     second_product = announcement_product(second)
-    first_parts = urlsplit(first_url)
-    second_parts = urlsplit(second_url)
-    if (
+    if any(
         first_parts._replace(fragment="") == second_parts._replace(fragment="")
         and first_parts.fragment != second_parts.fragment
+        for first_parts in announcement_item_urls(first)
+        for second_parts in announcement_item_urls(second)
     ):
         return False
     if first_product != second_product:
@@ -766,10 +778,14 @@ def deduplicate_announcements(articles: list[dict]) -> list[dict]:
         else:
             first, *rest = duplicates
             merged = merge_announcement(unique[first], article)
+            absorbed = []
             for index in rest:
-                merged = merge_announcement(merged, unique[index])
+                # A shared report can match two official items that differ from each other.
+                if same_announcement(merged, unique[index]):
+                    merged = merge_announcement(merged, unique[index])
+                    absorbed.append(index)
             unique[first] = merged
-            for index in reversed(rest):
+            for index in reversed(absorbed):
                 del unique[index]
     unique.sort(key=lambda item: item.get("published", ""), reverse=True)
     return unique
@@ -1134,6 +1150,62 @@ def verify_important_news(articles: list[dict]) -> list[dict]:
     return [item for item in verified_articles if item is not None]
 
 
+def markdown_url_length(url: str) -> int:
+    depth = 0
+    for token in re.finditer(r"\\[()]|[()]", url):
+        if token.group() == "(":
+            depth += 1
+        elif token.group() == ")":
+            if depth == 0:
+                return token.start()
+            depth -= 1
+    return len(url)
+
+
+def remove_unapproved_urls(content: str, allowed_urls: set[str]) -> str:
+    parts = []
+    position = 0
+    while match := URL_PATTERN.search(content, position):
+        start, end = match.span()
+        raw_url = match.group()
+        prefix = content[content.rfind("\n", 0, start) + 1:start]
+        tag_start = content.rfind("<", 0, start)
+        attribute = HTML_ATTRIBUTE_END.fullmatch(content[tag_start:start]) if tag_start >= 0 else None
+        parts.append(content[position:start])
+        if attribute:
+            quote = attribute.group("quote")
+            # A single quote can also occur in an unquoted or double-quoted URL.
+            if quote == "'":
+                raw_url = raw_url.split(quote, 1)[0]
+            if html.unescape(raw_url) in allowed_urls:
+                parts.append(raw_url)
+            position = start + len(raw_url)
+        elif prefix.endswith("<") or MARKDOWN_REFERENCE_START.fullmatch(prefix) or MARKDOWN_LINK_START.search(prefix):
+            if MARKDOWN_LINK_START.search(prefix):
+                raw_url = raw_url[:markdown_url_length(raw_url)]
+            destination = html.unescape(re.sub(r"\\([()])", r"\1", raw_url))
+            if destination in allowed_urls:
+                parts.append(raw_url)
+            position = start + len(raw_url)
+        else:
+            delimiter = JAPANESE_URL_DELIMITER.search(raw_url)
+            if delimiter and raw_url not in allowed_urls:
+                raw_url = raw_url[:delimiter.start()]
+                end = start + len(raw_url)
+            if raw_url in allowed_urls:
+                parts.append(raw_url)
+            else:
+                # Separate prose punctuation from a recognized bare URL.
+                candidate = raw_url
+                while candidate and candidate[-1] in ".,;:!?)]}":
+                    candidate = candidate[:-1]
+                    if candidate in allowed_urls:
+                        parts.append(f"<{candidate}>" + raw_url[len(candidate):])
+                        break
+            position = end
+    return ("".join(parts) + content[position:]).strip()
+
+
 def finalize_article_references(content: str, articles: list[dict]) -> str:
     by_id = {index + 1: article for index, article in enumerate(articles)}
 
@@ -1169,18 +1241,7 @@ def finalize_article_references(content: str, articles: list[dict]) -> str:
         if url
     }
 
-    def remove_unapproved_url(match):
-        original = match.group(0)
-        url = original
-        while url:
-            if url in allowed_urls:
-                return original
-            if url[-1] not in ".,;:!?)]}":
-                break
-            url = url[:-1]
-        return ""
-
-    return URL_PATTERN.sub(remove_unapproved_url, content).strip()
+    return remove_unapproved_urls(content, allowed_urls)
 
 
 def finalize_article_lead(content: str, articles: list[dict]) -> str:

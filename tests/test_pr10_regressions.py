@@ -104,6 +104,10 @@ class PR10RegressionTests(unittest.TestCase):
                 unique = generate_post.deduplicate_announcements(articles)
                 self.assertEqual({item["link"] for item in unique}, {first["link"], second["link"]})
 
+        mirror = {**first, "link": "https://google.com/folders-announcement"}
+        unique = generate_post.deduplicate_announcements([mirror, first, second, report])
+        self.assertEqual({item["link"] for item in unique}, {mirror["link"], second["link"]})
+
     def test_reference_and_prose_preserve_full_approved_urls(self):
         fragment = "https://developers.openai.com/api/docs/changelog#:~:text=Added%20feature%20one."
         trailing_parenthesis = "https://github.blog/changelog/feature_(preview)"
