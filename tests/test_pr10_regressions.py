@@ -69,6 +69,13 @@ class PR10RegressionTests(unittest.TestCase):
                          [articles[0]["link"], articles[2]["link"]])
         self.assertEqual(unique[0]["supplemental_links"][0]["link"], articles[1]["link"])
 
+    def test_same_publisher_roundups_with_the_same_title_stay_separate(self):
+        first = {"title": "AI news roundup", "link": "https://www.wired.com/story/roundup-1",
+                 "source": "Wired"}
+        second = {**first, "link": "https://wired.com/story/roundup-2"}
+        unique = generate_post.deduplicate_announcements([first, second])
+        self.assertEqual({item["link"] for item in unique}, {first["link"], second["link"]})
+
     def test_version_only_release_merges_with_report_citing_item(self):
         official = {"title": "v2.1.358", "link": RELEASE_LINK, "is_official": True,
                     "product": "claude_code", "source": "Claude Code Releases"}
@@ -88,6 +95,17 @@ class PR10RegressionTests(unittest.TestCase):
         self.assertEqual([item["link"] for item in unique[0]["supplemental_links"]],
                          [REPORT_LINK, second_report["link"]])
         self.assertEqual(unique[0]["product"], "claude_code")
+
+    def test_merged_reports_keep_the_later_reports_explicit_release_link(self):
+        official = {"title": "v2.1.358", "link": RELEASE_LINK, "is_official": True,
+                    "product": "claude_code"}
+        first = {"title": "Claude Code 2.1.358 adds background sessions", "link": REPORT_LINK}
+        second = {**first, "link": "https://www.wired.com/story/second-release",
+                  "related_links": [RELEASE_LINK]}
+        unique = generate_post.deduplicate_announcements([first, second, official])
+        self.assertEqual([item["link"] for item in unique], [RELEASE_LINK])
+        self.assertEqual({item["link"] for item in unique[0]["supplemental_links"]},
+                         {first["link"], second["link"]})
 
     def test_unknown_product_fallback_keeps_distinct_item_fragments(self):
         first = {"title": "Gemini adds folders", "link": "https://ai.googleblog.com/updates#first"}
@@ -151,6 +169,25 @@ class PR10RegressionTests(unittest.TestCase):
         self.assertNotIn(fabricated, result)
         self.assertEqual(result.count(approved), 1)
 
+    def test_link_destination_includes_quotes_backticks_and_quoted_spaces(self):
+        approved = "https://github.blog/changelog/feature"
+        for content in (
+            f"<a href='{approved}\"other'>another</a>",
+            f"<a href=\"{approved} other\">another</a>",
+            f"[another]({approved}`other)",
+            f"[another](<{approved} other>)",
+        ):
+            with self.subTest(content=content):
+                result = generate_post.finalize_article_references(content, [{"link": approved}])
+                self.assertNotIn(approved, result)
+
+    def test_bare_approved_url_keeps_japanese_prose_without_a_space(self):
+        approved = "https://github.blog/changelog/feature"
+        result = generate_post.finalize_article_references(
+            f"詳細は{approved}をご覧ください。", [{"link": approved}],
+        )
+        self.assertIn(f"<{approved}>をご覧ください。", result)
+
     def test_final_output_filters_urls_after_inserting_verified_title(self):
         model = make_response(
             f"# Generated {UNKNOWN_URL}/title\nIntro {UNKNOWN_URL}/intro\n"
@@ -172,7 +209,8 @@ class PR10RegressionTests(unittest.TestCase):
 
     def test_unavailable_and_unchecked_claims_are_absent_from_writer_input(self):
         article = {"title": "Gemini Skills are free for everyone", "source": "Wired",
-                   "published": "2026-12-26", "link": GEMS_LINK,
+                   "published": "2026-12-26", "link": GEMS_LINK + "/become-free-skills",
+                   "supplemental_links": [{"link": "https://techcrunch.com/free-skills-for-everyone"}],
                    "summary": "全員が無料で利用可能", "rss_summary": "Free for everyone"}
         for status in ("unavailable", "not_checked"):
             with self.subTest(status=status):
@@ -187,6 +225,12 @@ class PR10RegressionTests(unittest.TestCase):
                     result = generate_post.generate_article([{**article, "verification_status": status}])
                 prompt = create.call_args.kwargs["messages"][0]["content"]
                 self.assertIn(status, prompt)
+                with self.subTest(field="url"):
+                    self.assertNotIn(article["link"], prompt)
+                    self.assertNotIn(article["supplemental_links"][0]["link"], prompt)
+                    self.assertIn(article["link"], result)
+                with self.subTest(field="format"):
+                    self.assertIn("確認済みの項目につき1つのセクション", prompt)
                 for key in ("title", "summary", "rss_summary"):
                     with self.subTest(field=key):
                         self.assertNotIn(article[key], prompt)
@@ -195,14 +239,31 @@ class PR10RegressionTests(unittest.TestCase):
     def test_headline_only_page_is_insufficient_evidence(self):
         article = {"title": "Gemini Skills are free for everyone", "source": "Wired",
                    "link": GEMS_LINK, "summary": "全員が無料で利用可能"}
-        with (
-            patch.object(generate_post, "fetch_public_url",
-                         return_value=b"<h1>Gemini Skills are free for everyone</h1>"),
-            patch.object(generate_post, "create_claude_client") as client,
+        for page in (
+            b"<h1>Gemini Skills are free for everyone</h1>",
+            b"<title>Gemini Skills are free for everyone</title><h1>Gemini Skills are free for everyone</h1>",
+            b"<h1>Gemini Skills and a free plan for every workspace user are allegedly coming next month</h1>",
         ):
-            result = generate_post.verify_important_news([article])
-        client.assert_not_called()
-        self.assertEqual(result[0]["verification_status"], "unavailable")
+            with (
+                self.subTest(page=page),
+                patch.object(generate_post, "fetch_public_url", return_value=page),
+                patch.object(generate_post, "create_claude_client") as client,
+            ):
+                result = generate_post.verify_important_news([article])
+                client.assert_not_called()
+                self.assertEqual(result[0]["verification_status"], "unavailable")
+
+    def test_writer_receives_only_neutral_categories(self):
+        article = {"title": "公式の更新", "source": "Claude", "summary": "更新の概要。",
+                   "published": "2026-12-26", "link": RELEASE_LINK, "verification_status": "verified",
+                   "category": "全員に無料提供"}
+        create = Mock(return_value=make_response("# 更新\n## 概要"))
+        with patch.object(generate_post, "create_claude_client",
+                          return_value=SimpleNamespace(messages=SimpleNamespace(create=create))):
+            generate_post.generate_article([article])
+        prompt = create.call_args.kwargs["messages"][0]["content"]
+        self.assertIn("分類: AIニュース", prompt)
+        self.assertNotIn(article["category"], prompt)
 
     def test_collection_to_saved_article_uses_body_and_official_item(self):
         release_source = next(s for s in generate_post.OFFICIAL_UPDATE_SOURCES
