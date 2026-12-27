@@ -3,6 +3,7 @@ import json
 import re
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -105,10 +106,12 @@ class PR10RegressionTests(unittest.TestCase):
         first = {"title": "Claude Code 2.1.358 adds background sessions", "link": REPORT_LINK}
         second = {**first, "link": "https://www.wired.com/story/second-release",
                   "related_links": [RELEASE_LINK]}
-        unique = generate_post.deduplicate_announcements([first, second, official])
-        self.assertEqual([item["link"] for item in unique], [RELEASE_LINK])
-        self.assertEqual({item["link"] for item in unique[0]["supplemental_links"]},
-                         {first["link"], second["link"]})
+        for articles in permutations([first, second, official]):
+            with self.subTest(links=[item["link"] for item in articles]):
+                unique = generate_post.deduplicate_announcements(list(articles))
+                self.assertEqual([item["link"] for item in unique], [RELEASE_LINK])
+                self.assertEqual({item["link"] for item in unique[0]["supplemental_links"]},
+                                 {first["link"], second["link"]})
 
     def test_unknown_product_fallback_keeps_distinct_item_fragments(self):
         first = {"title": "Gemini adds folders", "link": "https://ai.googleblog.com/updates#first"}
@@ -267,6 +270,23 @@ class PR10RegressionTests(unittest.TestCase):
             result = generate_post.verify_important_news([article])
         client.assert_not_called()
         self.assertEqual(result[0]["verification_status"], "unavailable")
+
+    def test_official_feed_repeated_headline_does_not_count_as_item_body(self):
+        source = next(s for s in generate_post.OFFICIAL_UPDATE_SOURCES if s["product"] == "chatgpt")
+        headline = "ChatGPT introduces a conversation management tool for teams"
+        link = "https://openai.com/products/release-notes#projects"
+        fetch = Mock(side_effect=[rss((headline, link, f"<h1>{headline}</h1><p>{headline}</p>")),
+                                  TimeoutError("public item cannot be fetched")])
+        with (
+            patch.object(generate_post, "OFFICIAL_UPDATE_SOURCES", [source]),
+            patch.object(generate_post, "fetch_public_url", fetch),
+            patch.object(generate_post, "create_claude_client") as client,
+        ):
+            selected = generate_post.collect_official_updates(now=NOW)
+            verified = generate_post.verify_important_news(selected)
+        self.assertEqual(verified[0]["verification_status"], "unavailable")
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [source["url"], link])
+        client.assert_not_called()
 
     def test_writer_receives_only_neutral_categories(self):
         article = {"title": "公式の更新", "source": "Claude", "summary": "更新の概要。",
