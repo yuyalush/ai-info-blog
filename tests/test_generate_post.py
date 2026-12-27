@@ -228,8 +228,8 @@ class GeneratePostTests(unittest.TestCase):
         self.assertEqual(content, "# Generated")
         self.assertEqual(call["model"], "claude-sonnet-5-5")
         self.assertEqual(call["max_tokens"], 16000)
-        self.assertIn("https://example.com/15", call["messages"][0]["content"])
-        self.assertNotIn("https://example.com/16", call["messages"][0]["content"])
+        self.assertIn("[NEWS 15]", call["messages"][0]["content"])
+        self.assertNotIn("[NEWS 16]", call["messages"][0]["content"])
 
     def test_truncated_sonnet_response_is_rejected(self):
         with patch.object(

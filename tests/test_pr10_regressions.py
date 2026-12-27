@@ -253,6 +253,18 @@ class PR10RegressionTests(unittest.TestCase):
                 client.assert_not_called()
                 self.assertEqual(result[0]["verification_status"], "unavailable")
 
+    def test_long_anchor_heading_without_body_is_insufficient(self):
+        article = {"title": "Gemini trial", "source": "Google", "is_official": True,
+                   "link": "https://ai.googleblog.com/notes#trial", "summary": "プレビュー開始"}
+        page = b'<h2 id="trial">The limited trial is available by invitation for several months</h2>'
+        with (
+            patch.object(generate_post, "fetch_public_url", return_value=page),
+            patch.object(generate_post, "create_claude_client") as client,
+        ):
+            result = generate_post.verify_important_news([article])
+        client.assert_not_called()
+        self.assertEqual(result[0]["verification_status"], "unavailable")
+
     def test_writer_receives_only_neutral_categories(self):
         article = {"title": "公式の更新", "source": "Claude", "summary": "更新の概要。",
                    "published": "2026-12-26", "link": RELEASE_LINK, "verification_status": "verified",

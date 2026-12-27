@@ -105,15 +105,19 @@ POSTS_DIR = Path(__file__).parent.parent / "site" / "content" / "posts"
 HAIKU_MODEL = "claude-haiku-5-5"
 SONNET_MODEL = "claude-sonnet-5-5"
 MAX_SELECTED_ARTICLES = 15
+NEWS_CATEGORIES = ("AIニュース", "開発ツール", "モデル発表", "AI機能", "モバイル", "業界動向", "技術動向")
 SONNET_MAX_TOKENS = 16000
 HAIKU_MAX_TOKENS = 12000
 HAIKU_MAX_ATTEMPTS = 2
 RECENT_REFERENCE_LINE_PATTERN = re.compile(r"^>\s*参照:\s*(.*)$", re.MULTILINE)
-URL_PATTERN = re.compile(r"""https?://[^\s<>"`]+""", re.IGNORECASE)
-HTML_ATTRIBUTE_END = re.compile(r"""<[a-z][^<>]*\s[\w:-]+\s*=\s*(?P<quote>["']?)$""", re.IGNORECASE)
+URL_PATTERN = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+HTML_ATTRIBUTE_END = re.compile(r"""<[a-z][^<>]*\s[\w:-]+\s*=\s*(?P<quote>["']?)\s*$""", re.IGNORECASE)
 MARKDOWN_LINK_START = re.compile(r"\]\([ \t]*$")
 MARKDOWN_REFERENCE_START = re.compile(r"^[ \t]*\[[^\]\r\n]+\]:[ \t]*$")
-JAPANESE_URL_DELIMITER = re.compile(r"[、。「」『』（）【】]")
+BARE_URL_DELIMITER = re.compile(r"""[、。「」『』（）【】"`]""")
+JAPANESE_PROSE_START = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]")
+HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+NON_ARTICLE_TAGS = {"head", "title", "nav", "header", "footer", *HEADING_TAGS}
 TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref"}
 DATE_PATTERN = re.compile(
     r"\b(\d{4}-\d{2}-\d{2}|"
@@ -704,6 +708,10 @@ def same_announcement(first: dict, second: dict) -> bool:
     if first_product != second_product:
         return False
     if not first_product:
+        first_host = (urlsplit(first_url).hostname or "").removeprefix("www.")
+        second_host = (urlsplit(second_url).hostname or "").removeprefix("www.")
+        if first_host == second_host or (first.get("source") and first["source"] == second.get("source")):
+            return False
         first_title = " ".join(first.get("title", "").casefold().split())
         second_title = " ".join(second.get("title", "").casefold().split())
         return bool(first_title and first_title == second_title)
@@ -757,6 +765,9 @@ def merge_announcement(first: dict, second: dict) -> dict:
     for link in links:
         link["link"] = normalize_url(link["link"])
     primary["supplemental_links"] = links
+    primary["related_links"] = list(dict.fromkeys([
+        *primary.get("related_links", []), *supplemental.get("related_links", []),
+    ]))
     primary["link_is_item"] = primary.get("link_is_item", True)
     return primary
 
@@ -852,6 +863,7 @@ def classify_important_news(articles: list[dict]) -> list[dict]:
 重要ニュースとは、主要なAIモデルや製品の発表、業界に大きな影響を与える提携・資金調達・規制、重大な技術・安全上の進展などです。小さな更新、重複、AIとの関連が薄い記事は選ばないでください。
 重要なニュースがあれば、重要度順に最大{MAX_SELECTED_ARTICLES}件を選び、各記事を事実に基づいて日本語で簡潔に要約してください。選択した記事の番号は入力の番号をそのまま使ってください。
 
+分類は「{'、'.join(NEWS_CATEGORIES)}」から選んでください。
 結果は次の形式のJSONだけで返してください。重要ニュースがなければ important を false、articles を空配列にしてください。
 {{"important": true, "articles": [{{"id": 1, "category": "モデル発表", "summary": "要約"}}]}}
 
@@ -905,7 +917,7 @@ def classify_important_news(articles: list[dict]) -> list[dict]:
             continue
 
         category = item.get("category")
-        if not isinstance(category, str) or not category.strip():
+        if not isinstance(category, str) or category.strip() not in NEWS_CATEGORIES:
             print(f"[WARN] Invalid Haiku category for article {article_id}; using default", file=sys.stderr)
             category = "AIニュース"
 
@@ -923,19 +935,22 @@ def classify_important_news(articles: list[dict]) -> list[dict]:
 
 
 class VisibleTextParser(HTMLParser):
-    def __init__(self):
+    def __init__(self, body_only: bool = False):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.hidden_depth = 0
+        self.hidden_tags = {"script", "style", "noscript", "svg"}
+        if body_only:
+            self.hidden_tags.update(NON_ARTICLE_TAGS)
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "noscript", "svg"):
+        if tag in self.hidden_tags:
             self.hidden_depth += 1
         elif tag in ("p", "div", "li", "h1", "h2", "h3", "br"):
             self.parts.append(" ")
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style", "noscript", "svg") and self.hidden_depth:
+        if tag in self.hidden_tags and self.hidden_depth:
             self.hidden_depth -= 1
         elif tag in ("p", "div", "li", "h1", "h2", "h3", "br"):
             self.parts.append(" ")
@@ -945,8 +960,8 @@ class VisibleTextParser(HTMLParser):
             self.parts.append(data)
 
 
-def extract_page_text(body: bytes) -> str:
-    parser = VisibleTextParser()
+def extract_page_text(body: bytes, *, body_only: bool = False) -> str:
+    parser = VisibleTextParser(body_only)
     parser.feed(body.decode("utf-8", errors="replace"))
     parser.close()
     return " ".join(" ".join(parser.parts).split())
@@ -962,21 +977,22 @@ class AnchorTextParser(HTMLParser):
         self.heading_level = None
         self.done = False
         self.hidden_depth = 0
+        self.hidden_tags = {"script", "style", "noscript", "svg", *NON_ARTICLE_TAGS}
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if self.done:
             return
-        if self.heading_level is not None and re.fullmatch(r"h[1-6]", tag):
+        if self.heading_level is not None and tag in HEADING_TAGS:
             if int(tag[1]) <= self.heading_level:
                 self.done = True
                 return
         if self.target_depth is None and attrs.get("id") == self.anchor:
             self.target_depth = self.depth
-            if re.fullmatch(r"h[1-6]", tag):
+            if tag in HEADING_TAGS:
                 self.heading_level = int(tag[1])
         if self.target_depth is not None:
-            if tag in ("script", "style", "noscript", "svg", "nav", "footer", "header"):
+            if tag in self.hidden_tags:
                 self.hidden_depth += 1
             elif not self.hidden_depth:
                 self.parts.append(" ")
@@ -991,7 +1007,7 @@ class AnchorTextParser(HTMLParser):
                        "input", "link", "meta", "param", "source", "track", "wbr"):
             self.depth = max(0, self.depth - 1)
         if self.target_depth is not None:
-            if tag in ("script", "style", "noscript", "svg", "nav", "footer", "header") and self.hidden_depth:
+            if tag in self.hidden_tags and self.hidden_depth:
                 self.hidden_depth -= 1
             if (
                 self.heading_level is None and self.depth == self.target_depth
@@ -1067,7 +1083,7 @@ def verify_important_news(articles: list[dict]) -> list[dict]:
                     raise ValueError("The official update has no item-specific link or evidence")
                 body = fetch_public_url(link, MAX_PAGE_BYTES)
                 fragment = urlsplit(link).fragment
-                page_text = extract_anchor_text(body, fragment) if fragment else extract_page_text(body)
+                page_text = extract_anchor_text(body, fragment) if fragment else extract_page_text(body, body_only=True)
                 if (
                     not sufficient_evidence(page_text)
                     or page_text.strip() == article["title"].strip()
@@ -1165,42 +1181,50 @@ def markdown_url_length(url: str) -> int:
 def remove_unapproved_urls(content: str, allowed_urls: set[str]) -> str:
     parts = []
     position = 0
+    longest_urls_first = sorted(allowed_urls, key=len, reverse=True)
     while match := URL_PATTERN.search(content, position):
         start, end = match.span()
         raw_url = match.group()
         prefix = content[content.rfind("\n", 0, start) + 1:start]
         tag_start = content.rfind("<", 0, start)
         attribute = HTML_ATTRIBUTE_END.fullmatch(content[tag_start:start]) if tag_start >= 0 else None
+        markdown_inline = MARKDOWN_LINK_START.search(prefix)
         parts.append(content[position:start])
         if attribute:
             quote = attribute.group("quote")
-            # A single quote can also occur in an unquoted or double-quoted URL.
-            if quote == "'":
-                raw_url = raw_url.split(quote, 1)[0]
+            close = content.find(quote, start) if quote else -1
+            if close >= 0:
+                raw_url = content[start:close]
             if html.unescape(raw_url) in allowed_urls:
                 parts.append(raw_url)
             position = start + len(raw_url)
-        elif prefix.endswith("<") or MARKDOWN_REFERENCE_START.fullmatch(prefix) or MARKDOWN_LINK_START.search(prefix):
-            if MARKDOWN_LINK_START.search(prefix):
+        elif prefix.endswith("<") or MARKDOWN_REFERENCE_START.fullmatch(prefix) or markdown_inline:
+            if prefix.endswith("<"):
+                enclosed = re.match(r"([^<>\r\n]*)>", content[start:])
+                if enclosed:
+                    raw_url = enclosed.group(1)
+            elif markdown_inline:
                 raw_url = raw_url[:markdown_url_length(raw_url)]
             destination = html.unescape(re.sub(r"\\([()])", r"\1", raw_url))
             if destination in allowed_urls:
                 parts.append(raw_url)
             position = start + len(raw_url)
         else:
-            delimiter = JAPANESE_URL_DELIMITER.search(raw_url)
+            delimiter = BARE_URL_DELIMITER.search(raw_url)
             if delimiter and raw_url not in allowed_urls:
                 raw_url = raw_url[:delimiter.start()]
                 end = start + len(raw_url)
             if raw_url in allowed_urls:
                 parts.append(raw_url)
             else:
-                # Separate prose punctuation from a recognized bare URL.
-                candidate = raw_url
-                while candidate and candidate[-1] in ".,;:!?)]}":
-                    candidate = candidate[:-1]
-                    if candidate in allowed_urls:
-                        parts.append(f"<{candidate}>" + raw_url[len(candidate):])
+                # Delimit an approved bare URL before resuming scanning in the prose.
+                for candidate in longest_urls_first:
+                    if not raw_url.startswith(candidate):
+                        continue
+                    suffix = raw_url[len(candidate):]
+                    if JAPANESE_PROSE_START.match(suffix) or all(char in ".,;:!?)]}" for char in suffix):
+                        parts.append(f"<{candidate}>")
+                        end = start + len(candidate)
                         break
             position = end
     return ("".join(parts) + content[position:]).strip()
@@ -1283,14 +1307,16 @@ def generate_article(articles: list[dict]) -> str:
         news_lines.extend([
             f"- [NEWS {index}] [{article['source']}] ({article['published']})",
             f"  本文確認状態: {status}",
+        ])
+        if status != "verified":
+            continue
+        category = article.get("category")
+        news_lines.extend([
+            f"  見出し: {article.get('verified_title', '本文確認済みのニュース')}",
+            f"  分類: {category if category in NEWS_CATEGORIES else 'AIニュース'}",
+            f"  本文に基づく要約: {article['summary']}",
             f"  主リンク: {article['link']}",
         ])
-        if status == "verified":
-            news_lines.extend([
-                f"  見出し: {article.get('verified_title', '本文確認済みのニュース')}",
-                f"  分類: {article.get('category', 'AIニュース')}",
-                f"  本文に基づく要約: {article['summary']}",
-            ])
         supplemental = " / ".join(item["link"] for item in article.get("supplemental_links", []) if item.get("link"))
         if supplemental:
             news_lines.append(f"  補足リンク: {supplemental}")
@@ -1317,11 +1343,12 @@ def generate_article(articles: list[dict]) -> str:
 ## 記事フォーマット（必ず守ること）
 - 1行目: `# 記事タイトル`（今日の主要ニュースを反映した魅力的な見出し）
 - 2〜3行の導入文（今日のAI界隈のハイライトを簡潔に）
-- 選ばれた重要ニュースを最大15件、各ニュースにつき1つのセクション（`## セクション名` 形式、各150〜250字）
+- 確認済みの項目につき1つのセクション（`## セクション名` 形式、各150〜250字）
   - 各セクションの末尾に対応するNEWS IDを `> 参照: [NEWS 1]` の形式で記載
+- 未確認の項目に触れる場合は確認状況と出典だけを簡潔に記し、NEWS IDで参照を付ける
 - `## まとめ` セクション（100〜150字、今日のトレンドを総括）
 
-ニュース一覧にない情報を補わず、選ばれたニュースをできるだけ多く取り上げてください。
+ニュース一覧にない情報を補わず、確認済みのニュースをできるだけ多く取り上げてください。確認済みの項目がない場合はまとめを省略してください。
 """
 
     message = client.messages.create(
