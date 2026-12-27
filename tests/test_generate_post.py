@@ -228,8 +228,8 @@ class GeneratePostTests(unittest.TestCase):
         self.assertEqual(content, "# Generated")
         self.assertEqual(call["model"], "claude-sonnet-5-5")
         self.assertEqual(call["max_tokens"], 16000)
-        self.assertIn("AI story 15", call["messages"][0]["content"])
-        self.assertNotIn("AI story 16", call["messages"][0]["content"])
+        self.assertIn("[NEWS 15]", call["messages"][0]["content"])
+        self.assertNotIn("[NEWS 16]", call["messages"][0]["content"])
 
     def test_truncated_sonnet_response_is_rejected(self):
         with patch.object(
@@ -277,7 +277,7 @@ class GeneratePostTests(unittest.TestCase):
         self.assertEqual(selected[0]["rss_summary"], "Summary 1")
         self.assertEqual(selected[0]["summary"], "Haiku summary")
 
-    def test_sonnet_receives_original_rss_summary(self):
+    def test_sonnet_receives_verified_summary_without_rss_summary(self):
         call = {}
 
         def create(**kwargs):
@@ -285,7 +285,8 @@ class GeneratePostTests(unittest.TestCase):
             return make_response("# Generated")
 
         article = make_articles(1)[0]
-        article.update(rss_summary="Original feed description", summary="Haiku summary")
+        article.update(verification_status="verified", rss_summary="Original feed description",
+                       summary="Summary based on the article body")
         with patch.object(
             generate_post.anthropic,
             "Anthropic",
@@ -293,8 +294,8 @@ class GeneratePostTests(unittest.TestCase):
         ):
             generate_post.generate_article([article])
 
-        self.assertIn("Original feed description", call["messages"][0]["content"])
-        self.assertIn("Haiku summary", call["messages"][0]["content"])
+        self.assertNotIn("Original feed description", call["messages"][0]["content"])
+        self.assertIn("Summary based on the article body", call["messages"][0]["content"])
 
     def test_official_html_extracts_dated_item_and_enforces_72_hour_window(self):
         source = {
@@ -761,7 +762,8 @@ The API adds watermark management for generated image assets and exported media.
             }],
         }, ensure_ascii=False))
         with (
-            patch.object(generate_post, "fetch_public_url", return_value=b"<p>Official release text.</p>"),
+            patch.object(generate_post, "fetch_public_url",
+                         return_value=b"<p>The official release describes a new feature for developer teams.</p>"),
             patch.object(
                 generate_post.anthropic,
                 "Anthropic",
@@ -805,7 +807,8 @@ The API adds watermark management for generated image assets and exported media.
             captured.update(kwargs)
             return make_response("# 記事\n## ニュース\n本文\n> 参照: [NEWS 1]")
         with (
-            patch.object(generate_post, "fetch_public_url", return_value=b"<p>Page evidence</p>"),
+            patch.object(generate_post, "fetch_public_url",
+                         return_value=b"<p>The update is available in a limited preview for developer teams.</p>"),
             patch.object(generate_post, "create_claude_client",
                          return_value=SimpleNamespace(messages=SimpleNamespace(create=create))),
         ):
@@ -822,7 +825,8 @@ The API adds watermark management for generated image assets and exported media.
         article = make_articles(1)[0]
         response = make_response('{"articles": [{"id": 1, "supported": false}]}')
         with (
-            patch.object(generate_post, "fetch_public_url", return_value=b"<p>Page evidence</p>"),
+            patch.object(generate_post, "fetch_public_url",
+                         return_value=b"<p>The update is available in a limited preview for developer teams.</p>"),
             patch.object(generate_post, "create_claude_client",
                          return_value=SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response))),
         ):
