@@ -553,8 +553,8 @@ def collect_official_updates(
                          if part.get("value", "").strip()),
                         entry.get("summary", ""),
                     )
-                    evidence = extract_page_text(content.encode("utf-8"))
-                    if evidence.strip() == title:
+                    evidence = extract_page_text(content.encode("utf-8"), body_only=True)
+                    if not sufficient_evidence(evidence, title):
                         evidence = ""
                     articles.append({
                         "title": title,
@@ -747,11 +747,14 @@ def same_announcement(first: dict, second: dict) -> bool:
         if version_only_release or len(announcement_tokens(first) & announcement_tokens(second)) >= 2:
             return True
 
-    first_tokens = announcement_tokens(first)
-    second_tokens = announcement_tokens(second)
-    if not first_tokens or not second_tokens:
-        return False
-    return len(first_tokens) >= 2 and first_tokens == second_tokens
+    # A version-only official title can replace the report that established the match.
+    first_titles = (first, *first.get("supplemental_links", []))
+    second_titles = (second, *second.get("supplemental_links", []))
+    return any(
+        len(tokens) >= 2 and tokens == other_tokens
+        for tokens in map(announcement_tokens, first_titles)
+        for other_tokens in map(announcement_tokens, second_titles)
+    )
 
 
 def merge_announcement(first: dict, second: dict) -> dict:
@@ -1041,11 +1044,12 @@ def extract_anchor_text(body: bytes, fragment: str) -> str:
     return " ".join(" ".join(parser.parts).split())
 
 
-def sufficient_evidence(text: str) -> bool:
-    return (
-        len(text.strip()) >= MIN_EVIDENCE_CHARS
-        and not text.rstrip().endswith(("...", "…"))
-    )
+def sufficient_evidence(text: str, headline: str = "") -> bool:
+    body = " ".join(text.split())
+    headline = " ".join(headline.split())
+    while headline and body.startswith(headline + " "):
+        body = body[len(headline):].lstrip()
+    return body != headline and len(body) >= MIN_EVIDENCE_CHARS and not body.endswith(("...", "…"))
 
 
 def parse_model_json(response_text: str) -> dict:
@@ -1096,10 +1100,7 @@ def verify_important_news(articles: list[dict]) -> list[dict]:
                 body = fetch_public_url(link, MAX_PAGE_BYTES)
                 fragment = urlsplit(link).fragment
                 page_text = extract_anchor_text(body, fragment) if fragment else extract_page_text(body, body_only=True)
-                if (
-                    not sufficient_evidence(page_text)
-                    or page_text.strip() == article["title"].strip()
-                ):
+                if not sufficient_evidence(page_text, article["title"]):
                     raise ValueError("The linked page contained insufficient readable text")
             evidence_by_id[index + 1] = page_text[:MAX_VERIFICATION_CHARS]
         except Exception as exc:
