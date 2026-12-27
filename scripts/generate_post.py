@@ -707,9 +707,6 @@ def announcement_publishers(article: dict) -> set[tuple[str, str]]:
 def same_announcement(first: dict, second: dict) -> bool:
     first_url = normalize_url(first.get("link", ""))
     second_url = normalize_url(second.get("link", ""))
-    if first_url and second_url and first.get("link_is_item", True) and second.get("link_is_item", True) and first_url == second_url:
-        return True
-
     first_product = announcement_product(first)
     second_product = announcement_product(second)
     if any(
@@ -719,6 +716,28 @@ def same_announcement(first: dict, second: dict) -> bool:
         for second_parts in announcement_item_urls(second)
     ):
         return False
+    first_item_urls = {
+        normalize_url(url)
+        for url in (
+            [first.get("link", "")] if first.get("link_is_item", True) else []
+        ) + [
+            item.get("link", "") for item in first.get("supplemental_links", [])
+            if isinstance(item, dict)
+        ]
+        if url
+    }
+    second_item_urls = {
+        normalize_url(url)
+        for url in (
+            [second.get("link", "")] if second.get("link_is_item", True) else []
+        ) + [
+            item.get("link", "") for item in second.get("supplemental_links", [])
+            if isinstance(item, dict)
+        ]
+        if url
+    }
+    if first_item_urls & second_item_urls:
+        return True
     if first_product != second_product:
         return False
     if not first_product:

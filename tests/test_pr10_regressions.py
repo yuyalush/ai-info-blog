@@ -70,6 +70,34 @@ class PR10RegressionTests(unittest.TestCase):
                          [articles[0]["link"], articles[2]["link"]])
         self.assertEqual(unique[0]["supplemental_links"][0]["link"], articles[1]["link"])
 
+    def test_repeated_supplemental_article_url_is_not_added_again(self):
+        wired = {"title": "Gemini adds workspace folders",
+                 "link": "https://www.wired.com/story/gemini", "source": "Wired"}
+        techcrunch = {"title": "Gemini adds workspace folders",
+                      "link": "https://techcrunch.com/gemini", "source": "TechCrunch"}
+
+        unique = generate_post.deduplicate_announcements([wired, techcrunch, techcrunch])
+
+        self.assertEqual(len(unique), 1)
+        self.assertEqual(
+            [item["link"] for item in unique[0]["supplemental_links"]],
+            [techcrunch["link"]],
+        )
+        first_fragment = {
+            **wired,
+            "link": "https://ai.googleblog.com/updates#first",
+            "supplemental_links": [techcrunch],
+        }
+        second_fragment = {
+            **wired,
+            "link": "https://ai.googleblog.com/updates#second",
+            "supplemental_links": [techcrunch],
+        }
+        self.assertEqual(
+            len(generate_post.deduplicate_announcements([first_fragment, second_fragment])),
+            2,
+        )
+
     def test_same_publisher_roundups_with_the_same_title_stay_separate(self):
         first = {"title": "AI news roundup", "link": "https://www.wired.com/story/roundup-1",
                  "source": "Wired"}
