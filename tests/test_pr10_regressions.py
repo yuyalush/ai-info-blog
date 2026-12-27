@@ -75,6 +75,9 @@ class PR10RegressionTests(unittest.TestCase):
         second = {**first, "link": "https://wired.com/story/roundup-2"}
         unique = generate_post.deduplicate_announcements([first, second])
         self.assertEqual({item["link"] for item in unique}, {first["link"], second["link"]})
+        syndicated = {**first, "link": "https://techcrunch.com/roundup", "source": "TechCrunch"}
+        unique = generate_post.deduplicate_announcements([syndicated, first, second])
+        self.assertEqual({item["link"] for item in unique}, {syndicated["link"], second["link"]})
 
     def test_version_only_release_merges_with_report_citing_item(self):
         official = {"title": "v2.1.358", "link": RELEASE_LINK, "is_official": True,

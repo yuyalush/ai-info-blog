@@ -690,6 +690,20 @@ def announcement_item_urls(article: dict) -> list:
     ]
 
 
+def announcement_publishers(article: dict) -> set[tuple[str, str]]:
+    hosts = {
+        ("host", url.hostname.removeprefix("www."))
+        for url in announcement_item_urls(article)
+        if url.hostname
+    }
+    sources = {
+        ("source", item["source"])
+        for item in (article, *article.get("supplemental_links", []))
+        if item.get("source")
+    }
+    return hosts | sources
+
+
 def same_announcement(first: dict, second: dict) -> bool:
     first_url = normalize_url(first.get("link", ""))
     second_url = normalize_url(second.get("link", ""))
@@ -708,9 +722,7 @@ def same_announcement(first: dict, second: dict) -> bool:
     if first_product != second_product:
         return False
     if not first_product:
-        first_host = (urlsplit(first_url).hostname or "").removeprefix("www.")
-        second_host = (urlsplit(second_url).hostname or "").removeprefix("www.")
-        if first_host == second_host or (first.get("source") and first["source"] == second.get("source")):
+        if announcement_publishers(first) & announcement_publishers(second):
             return False
         first_title = " ".join(first.get("title", "").casefold().split())
         second_title = " ".join(second.get("title", "").casefold().split())
